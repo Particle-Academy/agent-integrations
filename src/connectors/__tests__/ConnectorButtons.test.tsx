@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { describe, it, expect, vi, beforeEach } from "vitest";
-import { render, screen, fireEvent, cleanup } from "@testing-library/react";
+import { render, screen, fireEvent, cleanup } from "../../test-dom";
 import { ConnectorButtons } from "../ConnectorButtons";
 
 const server = { serverName: "Decksmith", mcpUrl: "https://decksmith.dev/mcp" };

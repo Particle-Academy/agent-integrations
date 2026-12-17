@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "../../test-dom";
 
 import { useCoworkSession, type UseCoworkSessionOptions } from "../use-cowork-session";
 import { createMemoryTransport, type PeerTransport } from "../transport";

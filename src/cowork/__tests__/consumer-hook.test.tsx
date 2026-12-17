@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "../../test-dom";
 import { useEffect, useMemo } from "react";
 
 import { createDomNavigationAgent } from "../../dom-navigation/agent";

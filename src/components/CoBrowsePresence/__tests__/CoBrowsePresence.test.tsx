@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, render, screen } from "../../../test-dom";
 import { CoBrowsePresence } from "../CoBrowsePresence";
 import { emitActivity, resetActivityRegistry } from "../../../presence/registry";
 import type { CoBrowseSession } from "../../../sharing/use-co-browse-session";
