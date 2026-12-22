@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { onActivity } from "../../presence/registry";
 
 /**
@@ -34,13 +34,21 @@ export type ScreensActivityBridgeProps = {
  * Renders nothing; pure side-effect component.
  */
 export function ScreensActivityBridge({ system, fadeMs = 1500 }: ScreensActivityBridgeProps) {
+  // The system value changes with every registry change, including the updates
+  // made below. An effect that depended on it would restart on its own update
+  // and cancel the fade it had just scheduled.
+  const latest = useRef(system);
+  useEffect(() => {
+    latest.current = system;
+  }, [system]);
+
   useEffect(() => {
     const fadeTimers = new Map<string, ReturnType<typeof setTimeout>>();
     const off = onActivity((event) => {
       const screenId = event.target.screenId;
       if (!screenId) return;
       // Only patch screens that are currently registered.
-      if (!system.registry.has(screenId)) return;
+      if (!latest.current.registry.has(screenId)) return;
       const activity = {
         agentId: event.agentId,
         agentName: event.agentName,
@@ -50,13 +58,13 @@ export function ScreensActivityBridge({ system, fadeMs = 1500 }: ScreensActivity
         elementId: event.target.elementId,
         label: event.target.label,
       };
-      system.updateScreen(screenId, { agentActivity: activity });
+      latest.current.updateScreen(screenId, { agentActivity: activity });
       const prev = fadeTimers.get(screenId);
       if (prev) clearTimeout(prev);
       fadeTimers.set(
         screenId,
         setTimeout(() => {
-          system.updateScreen(screenId, { agentActivity: null });
+          latest.current.updateScreen(screenId, { agentActivity: null });
           fadeTimers.delete(screenId);
         }, event.ttlMs ?? fadeMs),
       );
@@ -65,6 +73,6 @@ export function ScreensActivityBridge({ system, fadeMs = 1500 }: ScreensActivity
       off();
       for (const t of fadeTimers.values()) clearTimeout(t);
     };
-  }, [system, fadeMs]);
+  }, [fadeMs]);
   return null;
 }

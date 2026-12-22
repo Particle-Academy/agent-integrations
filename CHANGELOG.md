@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.70.1] - 2026-12-22
+
+### Fixed
+
+- **`ScreensActivityBridge` clears a screen's agent highlight again.** Its own
+  update restarted it and cancelled the fade, so the highlight
+  stayed on for good. It now clears after
+  `fadeMs`. Upgrade; nothing else to do.
+
 ## [0.70.0] - 2026-12-22
 
 ### Added
