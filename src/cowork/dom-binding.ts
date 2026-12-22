@@ -16,6 +16,7 @@
  * sent, only that it is active. React-free.
  */
 import { attributeHandle, isEditableText } from "../dom-navigation/agent";
+import { numberSetting } from "./engine";
 import type { CoworkSession } from "./session";
 
 export type BindCoworkDomOptions = {
@@ -53,7 +54,7 @@ function valueOf(el: Element): unknown {
 export function bindCoworkDom(session: Pick<CoworkSession, "reportField">, options: BindCoworkDomOptions = {}): () => void {
   const root = options.root ?? (typeof document === "undefined" ? undefined : document);
   if (!root) return () => {};
-  const throttleMs = Math.max(0, options.throttleMs ?? 150);
+  const throttleMs = Math.max(0, numberSetting("throttleMs", options.throttleMs, 150));
   const isUserEvent = options.isUserEvent ?? ((event: Event) => event.isTrusted);
   const pending = new Map<string, Pending>();
 

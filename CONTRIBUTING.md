@@ -31,6 +31,11 @@ cowork, mcp, relay-server, dom-navigation, components, ...).
   holds closed tool lists, sweeps every registered tool with every yes-shaped
   argument after staging, and checks the opt-in. A new staging bridge belongs
   in that file.
+- **Co-work agrees with its servers.** `src/cowork/__tests__/cowork-v1.json` and
+  `cowork-limits-v1.json` are byte-identical in the PHP, Node and Python packages and pinned
+  by SHA-256: change them in all four at once. Known differences from the PHP and Python
+  servers: a url with U+0085 or U+180E is allowed here and refused there, and string lengths
+  are counted in UTF-16 units here and in characters there.
 
 ## Changelog
 

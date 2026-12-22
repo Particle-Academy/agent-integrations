@@ -18,7 +18,7 @@
  * wrote after identifying the request.
  */
 import type { Decision, Envelope, Intent, Ref, Routing } from "./types";
-import { isValidRef } from "./engine";
+import { isValidRef, numberSetting } from "./engine";
 
 /** Everything that crosses the wire. Intents are the only frames that change session state. */
 export type CoworkFrame =
@@ -467,6 +467,7 @@ export type ServerTransportOptions = {
 };
 
 export function createServerTransport(options: ServerTransportOptions): PeerTransport {
+  const requestTimeoutMs = Math.max(1, numberSetting("requestTimeoutMs", options.requestTimeoutMs, 10_000));
   // Over the presence channel only lossy frames are accepted from peers. An
   // intent counts only when the SERVER relays it, under its own identification.
   const pipe = plumb(options.channel, options.self, options.event ?? "cowork", (frame) => frame.t !== "intent");
@@ -532,7 +533,6 @@ export function createServerTransport(options: ServerTransportOptions): PeerTran
   };
   options.channel.listen?.(".cowork.intent", onRelayed);
 
-  const requestTimeoutMs = Math.max(1, options.requestTimeoutMs ?? 10_000);
   const post = (path: string, body: Record<string, unknown>): Promise<Decision> =>
     withDeadline((signal) => postNow(path, body, signal), requestTimeoutMs, () => {
       drop(`timeout|${path}`, `POST ${base}${path} did not answer within ${requestTimeoutMs} ms; it counts as failed (cowork.transport.timeout). Check the fetch passed to createServerTransport settles.`);

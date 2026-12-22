@@ -881,7 +881,12 @@ onViewChange((path) => void live.current.reportVisit(path)); // a same-origin pa
   a second identity: call `session.leave()`, and your server's `leave`, before the switch.
 - **Waiting for a requested session?** Subscribe to the `channel` your server answered with,
   or `participantChannel(ref)` from `@particle-academy/agent-integrations/cowork`. Do not
-  build that name by hand: `user:1` is `private-cowork.participant.user=3A1`.
+  build that name by hand: `user:1` is `private-cowork.participant.user=3A1`. Both need
+  `particle-academy/fancy-cowork` 0.6.0 (PHP) or `@particle-academy/fancy-cowork` 0.4.0
+  (Node) or later on the server; an older one uses the ref as it is.
+- **A setting that is not what it must be throws a `TypeError`** naming it: a `subject` that
+  is not text, a limit or a `...Ms` option that is not a finite number of 0 or more, a rule
+  that is not lists of text. `undefined` and `null` are the default, never "no limit".
 - **In your middleware, `ctx.session.participants` and the other maps have no prototype.**
   Use `Object.keys` or `in`, not `.hasOwnProperty`.
 - **Joining late, or after the presence channel was joined, is fine.** The session

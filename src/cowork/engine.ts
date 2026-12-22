@@ -113,25 +113,90 @@ function choice<K extends keyof typeof CHOICES>(name: K, value: unknown): (typeo
   return value as (typeof CHOICES)[K][number];
 }
 
-/** `control` with its mode and scope checked. No control, or one without a mode, is baton: the default. */
+/**
+ * One numeric setting, checked. Absent, `undefined` or `null` is the default, never "no limit":
+ * a comparison with something that is not a number is always false, so the limit would be off.
+ *
+ * @internal
+ */
+export function numberSetting(name: string, value: unknown, fallback: number): number {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) throw new TypeError(`cowork config: \`${name}\` must be a number, 0 or more.`);
+  return value;
+}
+
+/** A group of named settings, without the undefined ones. A name nobody knows throws: it is a limit that would not apply. */
+function settings(name: string, value: unknown, known: readonly string[]): Record<string, unknown> {
+  if (!isRecord(value)) throw new TypeError(`cowork config: \`${name}\` must hold named settings.`);
+  const given = Object.entries(value).filter(([, setting]) => setting !== undefined);
+  const unknown = given.find(([key]) => !known.includes(key));
+  if (unknown) throw new TypeError(`cowork config: \`${name}\` has no setting \`${unknown[0]}\`; it takes ${known.join(", ")}.`);
+  return Object.fromEntries(given);
+}
+
+function numbers<T extends Record<string, number>>(name: string, value: unknown, defaults: T): T {
+  const given = settings(name, value ?? {}, Object.keys(defaults));
+  return Object.fromEntries(Object.entries(defaults).map(([key, fallback]) => [key, numberSetting(`${name}.${key}`, given[key], fallback)])) as T;
+}
+
+function texts(name: string, value: unknown): string[] {
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw new TypeError(`cowork config: \`${name}\` must be a list of text.`);
+  return [...(value as string[])];
+}
+
+function rules(name: string, value: unknown): LimitRule[] {
+  if (!Array.isArray(value)) throw new TypeError(`cowork config: \`${name}\` must be a list of rules.`);
+  return value.map((given: unknown, index) => {
+    const at = `${name}[${index}]`;
+    const rule = settings(at, given, ["kinds", "handles", "routes", "when"]);
+    for (const key of ["kinds", "handles", "routes"]) if (key in rule) rule[key] = texts(`${at}.${key}`, rule[key]);
+    const kind = (rule.kinds as string[] | undefined)?.find((known) => !(INTENT_KINDS as readonly string[]).includes(known));
+    if (kind !== undefined) throw new TypeError(`cowork config: \`${at}.kinds\` has no kind \`${kind}\`; the kinds are ${INTENT_KINDS.join(", ")}.`);
+    if ("when" in rule && typeof rule.when !== "string") throw new TypeError(`cowork config: \`${at}.when\` must be the name of a predicate.`);
+    return rule as LimitRule;
+  });
+}
+
+function limitRules(value: unknown): SessionConfig["limits"] {
+  const given = settings("limits", value ?? {}, Object.keys(DEFAULT_CONFIG.limits));
+  return {
+    allow: rules("limits.allow", given.allow ?? []),
+    deny: rules("limits.deny", given.deny ?? []),
+    mask: texts("limits.mask", given.mask ?? []),
+    viewOnly: texts("limits.viewOnly", given.viewOnly ?? []),
+  };
+}
+
+/** `control` with its mode, scope and idle window checked. No control, or one without a mode, is baton: the default. */
 function resolveControl(control: unknown): ControlConfig {
   if (control === undefined || control === null) return DEFAULT_CONFIG.control;
   if (!isRecord(control)) throw new TypeError("cowork config: `control` must be an object.");
   choice("control.scope", control.scope ?? "view");
-  return { ...control, mode: choice("control.mode", control.mode ?? "baton") } as ControlConfig;
+  const { idleMs, ...rest } = control;
+  const idle = idleMs === undefined || idleMs === null ? {} : { idleMs: numberSetting("control.idleMs", idleMs, 0) };
+  return { ...rest, ...idle, mode: choice("control.mode", control.mode ?? "baton") } as ControlConfig;
 }
 
-/** Fill a host's partial config from the defaults. Every limit stays configurable. Throws on an unknown consent, routing, control mode or scope. */
+/**
+ * Fill a host's partial config from the defaults. Every limit stays configurable. Throws on a
+ * setting that is not what it must be, because the quiet reading of one is a weaker rule.
+ */
 export function resolveConfig(input: SessionConfigInput = {}): SessionConfig {
+  const { subject, ...rest } = input;
+  if (subject !== undefined && subject !== null && (typeof subject !== "string" || subject === "")) {
+    throw new TypeError("cowork config: `subject` must be a ref: text that is not empty.");
+  }
   return {
     ...DEFAULT_CONFIG,
-    ...input,
+    ...rest,
+    ...(subject === undefined || subject === null ? {} : { subject }),
     consent: choice("consent", input.consent ?? DEFAULT_CONFIG.consent),
     routing: choice("routing", input.routing ?? DEFAULT_CONFIG.routing),
     control: resolveControl(input.control),
-    limits: { ...DEFAULT_CONFIG.limits, ...(input.limits ?? {}) },
-    rate: { ...DEFAULT_CONFIG.rate, ...(input.rate ?? {}) },
-    size: { ...DEFAULT_CONFIG.size, ...(input.size ?? {}) },
+    limits: limitRules(input.limits),
+    rate: numbers("rate", input.rate, DEFAULT_CONFIG.rate),
+    size: numbers("size", input.size, DEFAULT_CONFIG.size),
+    maxParticipants: numberSetting("maxParticipants", input.maxParticipants, DEFAULT_CONFIG.maxParticipants),
   };
 }
 

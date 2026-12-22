@@ -17,6 +17,7 @@ import {
   type EngineHost,
 } from "../engine";
 import { createCoworkSession, type CoworkSession, type CoworkSessionOptions } from "../session";
+import { bindCoworkDom } from "../dom-binding";
 import { createMemoryTransport, createServerTransport, type PresenceChannelLike } from "../transport";
 import type { Intent, SessionConfig, SessionConfigInput, SessionState, SessionStatus } from "../types";
 
@@ -288,4 +289,20 @@ describe("what a rank, a target and an intent may be", () => {
     expect((await send(61)).allow).toBe(true);
     for (const depth of [62, 5000]) expect(await send(depth)).toEqual({ allow: false, reason: "cowork.invalid.intent", status: 422 });
   });
+});
+
+describe("a time that is not a number", () => {
+  const options = { sessionId: "s", self: { ref: "a" }, authorize: () => true, config: { consent: "none" as const } };
+  const channel = {} as PresenceChannelLike;
+  for (const value of [NaN, Infinity, -1, "abc"] as number[]) {
+    it(`is refused when it is given: ${value}`, () => {
+      for (const name of ["stuckAfterMs", "adapterTimeoutMs", "idleAfterMs", "cursorIntervalMs", "followEchoMs", "heartbeatMs"]) {
+        expect(() => createCoworkSession({ ...options, transport: createMemoryTransport().connect({ ref: "a" }), [name]: value } as unknown as CoworkSessionOptions)).toThrow(
+          new TypeError(`cowork config: \`${name}\` must be a number, 0 or more.`),
+        );
+      }
+      expect(() => createServerTransport({ sessionId: "s", self: "a", channel, fetch: vi.fn(), requestTimeoutMs: value })).toThrow("`requestTimeoutMs` must be a number, 0 or more.");
+      expect(() => bindCoworkDom({ reportField: vi.fn() }, { throttleMs: value })).toThrow("`throttleMs` must be a number, 0 or more.");
+    });
+  }
 });

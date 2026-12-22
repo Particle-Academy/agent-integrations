@@ -14,7 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Co-work: `participantChannel(ref)`, the name of a participant's own private channel, as
-  the servers build it.
+  the servers build it. It needs `particle-academy/fancy-cowork` 0.6.0 (PHP) or
+  `@particle-academy/fancy-cowork` 0.4.0 (Node), or later: with an older server it is the
+  wrong name for a ref that has other characters than letters, digits and `_@,.;-`.
 
 ### Changed
 
@@ -48,6 +50,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   spelling, in lower case. `consent` is `none`, `notify` or `accept`; `routing` is
   `server` or `direct`; `control.mode` is `free`, `ranked` or `baton`; `control.scope` is
   `view` or `session`. For no control, write `{ mode: "free" }`.
+- **BREAKING: co-work, a `subject` that is not text throws**, as on the servers. What to do:
+  return a ref, `String(user.id)` for a numeric id. Absent or `null` is the starter.
+- **BREAKING: co-work, a limit that is not a number throws** instead of being no limit at all. This
+  covers every number in `rate` and `size`, `maxParticipants` and `control.idleMs`: each must
+  be finite and 0 or more. `limits`, `rate` and `size` must hold the names they know, `mask`
+  and `viewOnly` lists of text, and `allow` and `deny` lists of rules with known `kinds`. An
+  absent, `undefined` or `null` value is the default. The `...Ms` options of
+  `createCoworkSession`, `createServerTransport` and `bindCoworkDom` are checked when you
+  pass them. What to do: fix what the `TypeError` names; for a limit you want out of the way,
+  write a large number, not `Infinity`.
 - **BREAKING: co-work, the engine refuses a second identity on every operation.** Only
   joins and intents checked that the account acted for was the participant's own;
   `evaluateActivate`, `evaluateConsent`, `evaluateEnd`, `evaluateLeave` and

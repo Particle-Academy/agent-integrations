@@ -45,6 +45,7 @@ import {
   type MiddlewareEntry,
   type PipelineContext,
   type Result,
+  numberSetting,
 } from "./engine";
 import { createInputBlocker, type InputBlocker } from "./input-block";
 import { readFrame, type CoworkSyncState, type CoworkFrame, type PeerInfo, type PeerTransport, type PresenceEvent, type ReceivedFrame } from "./transport";
@@ -255,7 +256,7 @@ const GUARD_ACTION: Partial<Record<Intent["kind"], NavigationGuardAction>> = {
 export function createCoworkSession(options: CoworkSessionOptions): CoworkSession {
   const self = options.self.ref;
   const now = options.now ?? (() => Date.now());
-  const idleAfterMs = options.idleAfterMs ?? 30_000;
+  const idleAfterMs = numberSetting("idleAfterMs", options.idleAfterMs, 30_000);
   const transport = options.transport;
   const presenceRouting: "server" | "direct" =
     options.presenceRouting === "server" || options.presenceRouting === "direct"
@@ -263,7 +264,8 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
       : transport.routing === "server"
         ? "server"
         : "direct";
-  const cursorIntervalMs = options.cursorIntervalMs ?? (presenceRouting === "server" ? 100 : 50);
+  const cursorIntervalMs = numberSetting("cursorIntervalMs", options.cursorIntervalMs, presenceRouting === "server" ? 100 : 50);
+  const heartbeatMs = numberSetting("heartbeatMs", options.heartbeatMs, 30_000);
 
   // A misspelt setting is said here, once, not from inside a queued step later. A function
   // is not called yet: it may read what the host has not finished setting up.
@@ -335,7 +337,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
   let queue: Promise<unknown> = Promise.resolve();
   // A step that never finishes holds every receive and send queued after it. It cannot be
   // cancelled from here, but it must never be silent.
-  const stuckAfterMs = Math.max(1, options.stuckAfterMs ?? 10_000);
+  const stuckAfterMs = Math.max(1, numberSetting("stuckAfterMs", options.stuckAfterMs, 10_000));
   let queued = 0;
   /** What is in the state queue now (running or waiting), for `debug`. */
   const pendingSteps: string[] = [];
@@ -699,7 +701,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
 
   /** What a followed peer's visit or scroll just made this page do, so its echo is not re-sent. */
   const followEcho = { route: null as string | null, visitUntil: 0, scrollUntil: 0 };
-  const followEchoMs = Math.max(0, options.followEchoMs ?? 1000);
+  const followEchoMs = Math.max(0, numberSetting("followEchoMs", options.followEchoMs, 1000));
 
   /** One send, run inside `serial`. Callers go through {@link sendIntent}. */
   /** This page's own visit report, refused only because someone above it holds it. */
@@ -908,7 +910,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
 
   /** An adapter call that never settles must not hold the queue. */
   const TIMED_OUT = { ok: false, timedOut: true } as const;
-  const adapterTimeoutMs = Math.max(1, options.adapterTimeoutMs ?? 10_000);
+  const adapterTimeoutMs = Math.max(1, numberSetting("adapterTimeoutMs", options.adapterTimeoutMs, 10_000));
   const adapterDeadline = <T, F>(act: () => MaybePromise<T>, onTimeout: F): Promise<T | F> =>
     new Promise<T | F>((resolve, reject) => {
       const timer = setTimeout(() => resolve(onTimeout), adapterTimeoutMs);
@@ -1475,7 +1477,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
   // fired before this transport attached (the channel is usually joined first).
   background(resyncOutside);
   const heartbeatTimer = transport.heartbeat
-    ? setInterval(() => { if (!destroyed) void transport.heartbeat!(); }, Math.max(1000, options.heartbeatMs ?? 30_000))
+    ? setInterval(() => { if (!destroyed) void transport.heartbeat!(); }, Math.max(1000, heartbeatMs))
     : undefined;
 
   // -------------------------------------------------------------------------
