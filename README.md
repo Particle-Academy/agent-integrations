@@ -870,7 +870,20 @@ onViewChange((path) => void live.current.reportVisit(path)); // a same-origin pa
   the client engine.
 - **A misspelt `consent`, `routing`, `control.mode` or `control.scope` throws** a
   `TypeError` when the session is created, rather than run with a weaker rule than you
-  meant. Leave one out to get its default: `notify`, `server`, `baton`, `view`.
+  meant. Leave one out to get its default: `notify`, `server`, `baton`, `view`. A `config`
+  function is not called then, so it throws at its first use: from `getSnapshot()` and every
+  send, and once on the console for work nobody waits for, such as a frame that arrives.
+- **A limits rule without `kinds` covers only `visit`, `scroll`, `field`, `focus`, `click` and
+  `submit`.** Name `app`, `cursor`, `activity` or `control` in `kinds` to cover those.
+  `routes` treats an escaped path and the plain one as the same, and a visit to a path with
+  a `.` or `..` part is refused; report `location.pathname`.
+- **Leave before switching account.** Someone whose `actingFor` changes during a session is
+  a second identity: call `session.leave()`, and your server's `leave`, before the switch.
+- **Waiting for a requested session?** Subscribe to the `channel` your server answered with,
+  or `participantChannel(ref)` from `@particle-academy/agent-integrations/cowork`. Do not
+  build that name by hand: `user:1` is `private-cowork.participant.user=3A1`.
+- **In your middleware, `ctx.session.participants` and the other maps have no prototype.**
+  Use `Object.keys` or `in`, not `.hasOwnProperty`.
 - **Joining late, or after the presence channel was joined, is fine.** The session
   re-syncs from `GET /cowork/sessions/{id}` when it starts, on every presence
   acknowledgement and member join, and on a relayed intent from a peer it has not heard

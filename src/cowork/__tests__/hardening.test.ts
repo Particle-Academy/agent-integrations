@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import {
   createSessionState,
@@ -215,5 +215,77 @@ describe("what a remote peer can reach", () => {
     leaving?.({ ref: "b" });
     await settle();
     expect(follows(s)).toEqual({ a: null });
+  });
+});
+
+describe("a config given as a function", () => {
+  const settle = () => new Promise((done) => setTimeout(done, 20));
+  const make = (config: CoworkSessionOptions["config"], over: Partial<CoworkSessionOptions> = {}) => {
+    const hub = createMemoryTransport();
+    return { hub, s: createCoworkSession({ sessionId: "s", self: { ref: "a" }, transport: hub.connect({ ref: "a" }), config, authorize: () => true, blockInput: false, ...over }) };
+  };
+
+  it("is not called while the session is created, so it may read what is not ready yet", async () => {
+    const { s } = make(() => settings);
+    const settings: SessionConfigInput = { control: { mode: "free" } };
+    expect(s.getSnapshot().configured).toBe(true);
+    s.destroy();
+  });
+
+  it("still fails clearly on a setting nobody knows, at the first use", async () => {
+    const { s } = make(() => ({ control: { mode: "Free" } }) as never);
+    expect(() => s.getSnapshot()).toThrow("`control.mode`");
+    await expect(s.reportVisit("/x")).rejects.toThrow("`control.mode`");
+    s.destroy();
+  });
+
+  it("says so once, on the console, where nobody is waiting for an answer", async () => {
+    const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const loose: unknown[] = [];
+    const onLoose = (reason: unknown) => void loose.push(reason);
+    process.on("unhandledRejection", onLoose);
+    try {
+      const { hub, s } = make(() => ({ control: { mode: "Free" } }) as never);
+      const peer = hub.connect({ ref: "b" });
+      await settle();
+      await peer.send({ t: "hello", route: "/", revision: 0, follows: null });
+      await peer.send({ t: "intent", envelope: { id: "1" }, intent: app });
+      s.moveCursor({ x: 1, y: 1 });
+      await settle();
+      expect(loose).toEqual([]);
+      expect(error).toHaveBeenCalledTimes(1);
+      expect(error.mock.calls[0]!.map(String).join(" ")).toContain("`control.mode`");
+      s.destroy();
+    } finally {
+      process.off("unhandledRejection", onLoose);
+      error.mockRestore();
+    }
+  });
+});
+
+describe("what a rank, a target and an intent may be", () => {
+  it("a rank may come from a class or a proxy", async () => {
+    const blocked = async (rank: unknown) => {
+      const ranked = host({ control: { mode: "ranked", rank } as never });
+      const first = await evaluateIntent(ranked, two(), { from: "a", envelope: { view: "b", revision: 0 }, intent: scroll, now: 1 });
+      return !(await evaluateIntent(ranked, first.state, { from: "b", envelope: { view: "b", revision: 0 }, intent: scroll, now: 2 })).decision.allow;
+    };
+    expect(await blocked(Object.create({ a: 2, b: 1 }))).toBe(true);
+    expect(await blocked(new Proxy({}, { get: (_target, key) => (key === "a" ? 2 : 1) }))).toBe(true);
+    expect(await blocked({})).toBe(false);
+  });
+
+  it("a follow target is a ref or null", async () => {
+    for (const target of [["a"], 5, {}, true, "", "__proto__"]) {
+      expect((await evaluateFollow(host(), two(), { from: "b", target: target as never, now: 1 })).decision).toEqual({ allow: false, reason: "cowork.invalid.intent", status: 422 });
+    }
+    expect((await evaluateFollow(host(), two(), { from: "b", target: "a", now: 1 })).decision.allow).toBe(true);
+  });
+
+  it("an intent nests at most 62 levels", async () => {
+    const send = async (depth: number) =>
+      (await evaluateIntent(host(), two(), { from: "b", envelope: {}, intent: { ...app, payload: JSON.parse(`${"[".repeat(depth)}${"]".repeat(depth)}`) } as Intent, now: 1 })).decision;
+    expect((await send(61)).allow).toBe(true);
+    for (const depth of [62, 5000]) expect(await send(depth)).toEqual({ allow: false, reason: "cowork.invalid.intent", status: 422 });
   });
 });

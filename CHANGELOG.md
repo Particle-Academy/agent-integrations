@@ -11,6 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Co-work: `participantChannel(ref)`, the name of a participant's own private channel, as
+  the servers build it.
+
 ### Changed
 
 - Use Vitest, jsdom and a local React createRoot/act test harness; remove testing-library development dependencies without changing assertions or test counts.
@@ -21,11 +26,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or `sharedFields` glob with several `*` could take many seconds on a long value sent by
   a peer. Glob matching now takes time in proportion to the value; what a glob matches is
   unchanged. Nothing to do.
+- **BREAKING: co-work, a route rule covers every spelling of a path.** A visit whose path
+  has a `.` or `..` part, escaped or not, is refused (`cowork.denied.origin`), and `routes`
+  globs treat an escaped character and the character itself, and `//` and `/`, as the same.
+  What to do: report the path the browser shows (`location.pathname`); check any `routes`
+  glob that relied on an escaped spelling being different.
+- **BREAKING: co-work, a limits rule that names `app`, `cursor`, `activity` or `control` in
+  `kinds` now applies.** It was ignored. A rule without `kinds` covers what it did. What to
+  do: read your `limits` rules that name one of the four. An `allow` rule naming one now
+  limits that kind to what your allow rules match.
+- **BREAKING: co-work, `evaluateFollow` takes a ref or `null` as target**, else 422
+  `cowork.invalid.intent`, and an intent nested deeper than 62 levels is 422. Nothing to do,
+  unless you send either.
 - **BREAKING: co-work, an unknown `consent`, `routing`, `control.mode` or `control.scope`
   throws.** A misspelt mode ran with no control at all, a misspelt `consent: "accept"`
   waited for nobody, and a misspelt `scope: "session"` meant `view`. `resolveConfig` and
   `createCoworkSession` now throw a `TypeError` naming the setting; with
-  `useCoworkSession` it reaches your error boundary. An absent, `undefined` or `null`
+  `useCoworkSession` it reaches your error boundary. A `config` function is called at first
+  use, not at creation, and throws there. An absent, `undefined` or `null`
   value takes the default: `notify`, `server`, `baton`, `view`. What to do: check the
   spelling, in lower case. `consent` is `none`, `notify` or `accept`; `routing` is
   `server` or `direct`; `control.mode` is `free`, `ranked` or `baton`; `control.scope` is

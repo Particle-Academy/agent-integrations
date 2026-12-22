@@ -265,8 +265,9 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
         : "direct";
   const cursorIntervalMs = options.cursorIntervalMs ?? (presenceRouting === "server" ? 100 : 50);
 
-  // A misspelt setting is said here, once, not from inside a queued step later.
-  resolveConfig((typeof options.config === "function" ? options.config() : options.config) ?? {});
+  // A misspelt setting is said here, once, not from inside a queued step later. A function
+  // is not called yet: it may read what the host has not finished setting up.
+  if (typeof options.config !== "function") resolveConfig(options.config ?? {});
 
   let state: SessionState = createSessionState({
     id: options.sessionId,
@@ -317,6 +318,19 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     if (!el) return "none";
     const editable = (el as HTMLElement).isContentEditable || el.getAttribute("contenteditable") === "true" || el.getAttribute("contenteditable") === "";
     return `${el.tagName}${el.id ? `#${el.id}` : ""}${editable ? "[contenteditable]" : ""}${isRendered(el) ? "" : "(not rendered)"}`;
+  };
+  let saidFailure = false;
+  /**
+   * Work nobody waits for (a frame, a re-sync, a cursor). Its failure, such as a `config`
+   * function whose answer is not valid, is said once: there is no caller to throw to, and an
+   * unhandled rejection ends a Node process.
+   */
+  const background = (work: () => unknown): void => {
+    void (async () => work())().catch((error: unknown) => {
+      if (saidFailure || typeof console === "undefined") return;
+      saidFailure = true;
+      console.error("[cowork] A co-work step failed, and what it would have done was not done. This error is shown once.", error);
+    });
   };
   let queue: Promise<unknown> = Promise.resolve();
   // A step that never finishes holds every receive and send queued after it. It cannot be
@@ -565,7 +579,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     else mark?.removeAttribute("data-cowork-blocked");
     // Re-read the state at the hand-back, so the banner and the attribute clear on time.
     if (blocked?.until !== undefined && !destroyed) {
-      handBackTimer = setTimeout(changed, Math.max(0, blocked.until - now()));
+      handBackTimer = setTimeout(() => background(changed), Math.max(0, blocked.until - now()));
     }
   }
 
@@ -679,7 +693,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
   /** Sent outside the state queue (presence goes over the network). */
   function publishActivity(handle: string, active: boolean): void {
     lastActivitySent = { handle, active };
-    if (presenceRouting === "server") void sendSerial(() => sendPresence({ kind: "activity", handle, active }));
+    if (presenceRouting === "server") background(() => sendSerial(() => sendPresence({ kind: "activity", handle, active })));
     else void send({ t: "activity", view: self, handle, active });
   }
 
@@ -861,7 +875,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
       timer: setTimeout(() => {
         if (heldFields.get(key) !== entry || destroyed) return;
         heldFields.delete(key);
-        void sendIntent(entry.intent, entry.options);
+        background(() => sendIntent(entry.intent, entry.options));
       }, wait),
     };
     heldFields.set(key, entry);
@@ -1063,7 +1077,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
         followEcho.visitUntil = now() + followEchoMs;
         await applyToPage(from, intent);
         // This page's own report of where it now is: the one that must go out.
-        void sendIntentLater({ kind: "visit", url: intent.url }, true);
+        background(() => sendIntentLater({ kind: "visit", url: intent.url }, true));
       } else {
         followEcho.scrollUntil = now() + followEchoMs;
         await applyToPage(from, intent);
@@ -1154,10 +1168,10 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     for (const [handle, waiting] of [...waitingShared]) {
       if (elementFor(handle) !== target) continue;
       waitingShared.delete(handle);
-      void serial(async () => {
+      background(() => serial(async () => {
         if (destroyed || !onSameRoute(waiting.from)) return;
         await applyShared(waiting.from, waiting.intent);
-      });
+      }));
     }
   };
   const focusScope = root() as unknown as EventTarget | null;
@@ -1245,9 +1259,10 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
           return;
         }
         trace("learning an unknown sender first", { from });
-        void resyncOutside().then(() => {
+        background(async () => {
+          await resyncOutside();
           if (destroyed) return;
-          void serial(() => receiveNow(message, arrivedAt, true), `receive (after learning) from ${from}`);
+          await serial(() => receiveNow(message, arrivedAt, true), `receive (after learning) from ${from}`);
         });
         return;
       }
@@ -1352,7 +1367,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
       } else if (event.type === "joining") add(event.peer);
       else await drop(event.peer.ref);
       // The server knows routes, revisions and follows a presence event does not carry.
-      if (event.type !== "leaving") void resyncOutside();
+      if (event.type !== "leaving") background(resyncOutside);
       changed();
       // A second `here` is a re-acknowledgement (the socket reconnected); a member added
       // may be a peer whose socket did. Membership itself is already corrected above,
@@ -1454,11 +1469,11 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     warnReceive("transport-self", `This session is ${self} but its transport was created with self ${transport.self}: every intent relayed from ${transport.self} is dropped as this page's own. Create the transport with self ${self}.`);
   }
   trace("created", { sessionId: options.sessionId, self, routing: transport.routing, transportSelf: transport.self ?? null, channel: (transport.channel as { name?: unknown } | undefined)?.name ?? null });
-  const offFrame = transport.onFrame((message) => void receive(message));
-  const offPresence = transport.onPresence((event) => void onPresence(event));
+  const offFrame = transport.onFrame((message) => background(() => receive(message)));
+  const offPresence = transport.onPresence((event) => background(() => onPresence(event)));
   // At start, not only on an acknowledgement: laravel-echo never repeats a `here` that
   // fired before this transport attached (the channel is usually joined first).
-  void resyncOutside();
+  background(resyncOutside);
   const heartbeatTimer = transport.heartbeat
     ? setInterval(() => { if (!destroyed) void transport.heartbeat!(); }, Math.max(1000, options.heartbeatMs ?? 30_000))
     : undefined;
@@ -1484,11 +1499,11 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
       // A job that finds a newer position already sent does nothing, so a slow send
       // never queues stale positions behind it.
       queuedCursor = { route, ...cursor };
-      void sendSerial(async () => {
+      background(() => sendSerial(async () => {
         const latest = queuedCursor;
         queuedCursor = null;
         if (latest) await sendPresence({ kind: "cursor", ...latest });
-      });
+      }));
     }
     else void send({ t: "cursor", route, ...cursor });
   };
@@ -1506,7 +1521,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
   const republishPresence = (why: string): void => {
     if (destroyed || republishQueued || (!lastCursorSent && !lastActivitySent)) return;
     republishQueued = true;
-    void sendSerial(async () => {
+    background(() => sendSerial(async () => {
       republishQueued = false;
       if (destroyed) return;
       const cursor = pendingCursor || queuedCursor ? null : lastCursorSent;
@@ -1519,7 +1534,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
         if (cursor) await send({ t: "cursor", ...cursor });
         if (activity) await send({ t: "activity", view: self, ...activity });
       }
-    });
+    }));
   };
 
   // -------------------------------------------------------------------------

@@ -229,7 +229,32 @@ export function routeOf(url: string): string {
   return cut === -1 ? url : url.slice(0, cut);
 }
 
+/**
+ * A path with a `.` or `..` part, plain or encoded. A browser resolves those before it
+ * opens the address, so the path a rule read would not be the page that opens. An encoded
+ * slash or backslash separates parts too: some servers decode one before they route.
+ */
+function hasDotSegment(url: string): boolean {
+  const path = routeOf(url).replace(/%2e/gi, ".").replace(/%2f|%5c/gi, "/");
+  return path.split(/[/\\]/).some((part) => /^\.\.?(;|$)/.test(part));
+}
+
 const utf8 = new TextEncoder();
+/**
+ * One spelling per path, for comparing a route with a rule: a character and its escape are
+ * the same, `%2f` is `/`, `//` is `/`, and hex digits are upper case. The case of letters
+ * is kept, because paths are case-sensitive. In a rule, `*` stays the wildcard.
+ */
+function canonicalRoute(route: string, rule = false): string {
+  const escape = (text: string) => Array.from(utf8.encode(text), (byte) => `%${byte.toString(16).toUpperCase().padStart(2, "0")}`).join("");
+  return route
+    .replace(/%([0-9A-Fa-f]{2})|[^A-Za-z0-9._~/-]/gu, (match: string, hex?: string) => {
+      if (hex === undefined) return rule && match === "*" ? match : escape(match);
+      const char = String.fromCharCode(parseInt(hex, 16));
+      return /[A-Za-z0-9._~/-]/.test(char) ? char : match.toUpperCase();
+    })
+    .replace(/\/{2,}/g, "/");
+}
 /** UTF-8 bytes of the JSON encoding, keys in received order, no whitespace. */
 export const jsonBytes = (value: unknown): number => utf8.encode(JSON.stringify(value) ?? "").length;
 
@@ -238,7 +263,11 @@ const handleOf = (intent: Intent): string | undefined =>
     ? intent.handle
     : intent.kind === "scroll"
       ? intent.anchor
-      : undefined;
+      : intent.kind === "activity"
+        ? intent.handle
+        : intent.kind === "cursor" && "anchor" in intent
+          ? intent.anchor
+          : undefined;
 
 /** A map with no prototype: a key can only ever be an own property. */
 const dict = <T>(): Record<string, T> => Object.create(null) as Record<string, T>;
@@ -281,10 +310,15 @@ const subjectOf = (session: SessionState, config: SessionConfig): Ref => config.
 
 const isRevision = (v: unknown): v is number => typeof v === "number" && Number.isInteger(v) && v >= 0;
 
+/** An intent sits one level inside its request body, and PHP reads 63 levels of that. */
+const MAX_DEPTH = 62;
+const tooDeep = (value: unknown, left = MAX_DEPTH): boolean =>
+  typeof value === "object" && value !== null && (left === 0 || Object.values(value).some((inner) => tooDeep(inner, left - 1)));
+
 /** Structural validation of one intent and its envelope. Runs before anything else is asked. */
 export function validIntent(intent: unknown, envelope: Envelope): intent is Intent {
   if (!isRecord(intent) || typeof intent.kind !== "string" || !(INTENT_KINDS as readonly string[]).includes(intent.kind)) return false;
-  if (!isRecord(envelope)) return false;
+  if (!isRecord(envelope) || tooDeep(intent)) return false;
   if (envelope.to !== undefined && (!Array.isArray(envelope.to) || envelope.to.length > 64 || !envelope.to.every(isRef))) return false;
   if (envelope.view !== undefined && !isRef(envelope.view)) return false;
   const kind = intent.kind as IntentKind;
@@ -385,10 +419,10 @@ const payloadSize: Middleware = (ctx, intent, next) => {
   return next();
 };
 
-/** A relative same-origin path: `/`, not `//` or `/\`, no backslash, whitespace or control character. */
+/** A relative same-origin path: `/`, not `//` or `/\`, no backslash, whitespace, control character or `.`/`..` part. */
 export function isSameOriginPath(url: string): boolean {
   if (!url.startsWith("/") || url.startsWith("//")) return false;
-  if (url.includes("\\")) return false;
+  if (url.includes("\\") || hasDotSegment(url)) return false;
   return !/[\s\u0000-\u001f\u007f]/.test(url);
 }
 
@@ -406,6 +440,13 @@ const masking: Middleware = (ctx, intent, next) => {
   return next();
 };
 
+/** The route a rule reads: where a visit goes, where a cursor is, else where the view (or, without one, the sender) is. */
+function ruleRoute(ctx: PipelineContext, intent: Intent): string {
+  if (intent.kind === "visit") return routeOf(intent.url);
+  if (intent.kind === "cursor") return routeOf(intent.route);
+  return own(ctx.session.participants, ctx.view ?? ctx.from)?.route ?? "";
+}
+
 /**
  * One limits rule against one intent. `null` = not applicable (a criterion it
  * names has no value on this intent), else whether it matches. An undefined
@@ -417,8 +458,9 @@ async function ruleMatches(rule: LimitRule, ctx: PipelineContext, intent: Intent
   if (rule.kinds !== undefined && !rule.kinds.includes(intent.kind)) return false;
   if (rule.handles !== undefined && !anyGlob(rule.handles, handle!)) return false;
   if (rule.routes !== undefined) {
-    const route = intent.kind === "visit" ? routeOf(intent.url) : (own(ctx.session.participants, ctx.view!)?.route ?? "");
-    if (!anyGlob(rule.routes, route)) return false;
+    const route = ruleRoute(ctx, intent);
+    // Nobody can say which page a path with `..` means: it matches a deny rule and misses an allow rule.
+    if (hasDotSegment(route) ? !isDeny : !anyGlob(rule.routes.map((glob) => canonicalRoute(glob, true)), canonicalRoute(route))) return false;
   }
   if (rule.when !== undefined) {
     const answer = ctx.host.predicate ? await ctx.host.predicate(rule.when, ctx, intent) : undefined;
@@ -429,8 +471,10 @@ async function ruleMatches(rule: LimitRule, ctx: PipelineContext, intent: Intent
 }
 
 const limits: Middleware = async (ctx, intent, next) => {
-  if (!isViewKind(intent.kind)) return next();
-  const { allow, deny } = ctx.config.limits;
+  // A rule covers the kinds that act on a view. `app`, `cursor`, `activity` and `control` are covered only by a rule that names them.
+  const covers = (rule: LimitRule) => isViewKind(intent.kind) || (rule.kinds?.includes(intent.kind) ?? false);
+  const allow = ctx.config.limits.allow.filter(covers);
+  const deny = ctx.config.limits.deny.filter(covers);
   for (const rule of deny) if ((await ruleMatches(rule, ctx, intent, true)) === true) return refuse(REASONS.limit, 403);
   let applicable = false;
   for (const rule of allow) {
@@ -454,7 +498,8 @@ const revision: Middleware = (ctx, intent, next) => {
 const rankOf = (config: SessionConfig, ref: Ref): number => {
   if (config.control.mode !== "ranked") return 0;
   const rank = config.control.rank;
-  const value = typeof rank === "function" ? rank(ref) : own(rank, ref);
+  // Read as the host wrote it (a class, a proxy). What every object inherits is never a number.
+  const value = typeof rank === "function" ? rank(ref) : (rank as Record<Ref, number> | undefined)?.[ref];
   return typeof value === "number" && Number.isFinite(value) ? value : 0;
 };
 
@@ -844,6 +889,7 @@ export async function evaluateFollow(host: EngineHost, state: SessionState, inpu
   const early = prelude(host, input.from) ?? sessionGate(state);
   if (early) return refused(state, early);
   if (!host.members) return refused(state, refuse(REASONS.unconfiguredMembers, 403));
+  if (input.target !== null && !isRef(input.target)) return refused(state, refuse(REASONS.invalid, 422));
   for (const ref of input.target === null ? [input.from] : [input.from, input.target]) {
     if (!own(state.participants, ref) || !(await askMembers(host, ref))) return refused(state, refuse(REASONS.membership, 403));
   }
