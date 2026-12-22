@@ -32,6 +32,7 @@ import {
   evaluateFollow,
   evaluateIntent,
   evaluateLeave,
+  clone,
   globMatch,
   holderOf,
   isValidRef,
@@ -264,6 +265,9 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
         : "direct";
   const cursorIntervalMs = options.cursorIntervalMs ?? (presenceRouting === "server" ? 100 : 50);
 
+  // A misspelt setting is said here, once, not from inside a queued step later.
+  resolveConfig((typeof options.config === "function" ? options.config() : options.config) ?? {});
+
   let state: SessionState = createSessionState({
     id: options.sessionId,
     state: "live",
@@ -397,10 +401,19 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     };
   };
 
+  /**
+   * `ref` as the engine's sender. Whoever sent a frame was identified by the transport or
+   * the server; the account they act for is the one the server listed them with.
+   */
+  const person = (ref: Ref): { from: Ref; actingFor?: Ref } => {
+    const actingFor = state.participants[ref]?.actingFor;
+    return { from: ref, ...(actingFor !== undefined ? { actingFor } : {}) };
+  };
+
   const host = (): EngineHost => ({
     identity: true,
     config: resolvedConfig(),
-    members: options.members ?? ((ref) => ref in state.participants),
+    members: options.members ?? ((ref) => Object.prototype.hasOwnProperty.call(state.participants, ref)),
     authorize: options.authorize,
     ...(options.predicate ? { predicate: options.predicate } : {}),
     ...(options.middleware ? { middleware: options.middleware } : {}),
@@ -1267,7 +1280,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
           // hello cannot make a stale intent current again.
           const p = state.participants[from];
           if (p && frame.revision >= p.revision) {
-            const next = structuredClone(state);
+            const next = clone(state);
             next.participants[from]!.route = routeOf(frame.route);
             next.participants[from]!.revision = frame.revision;
             state = next;
@@ -1280,7 +1293,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
           return;
         }
         case "follow": {
-          const result = await evaluateFollow(host(), state, { from, target: frame.target, now: now() });
+          const result = await evaluateFollow(host(), state, { ...person(from), target: frame.target, now: now() });
           if (!result.decision.allow) {
             report({ reason: result.decision.reason, status: result.decision.status, from, kind: "follow", stage: "receiver" });
             return;
@@ -1297,7 +1310,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
       const add = (peer: PeerInfo) => {
         if (peer.label !== undefined) labels.set(peer.ref, peer.label);
         if (!isValidRef(peer.ref) || Object.prototype.hasOwnProperty.call(state.participants, peer.ref)) return;
-        const next = structuredClone(state);
+        const next = clone(state);
         next.participants[peer.ref] = {
           ref: peer.ref,
           ...(peer.label !== undefined ? { label: peer.label } : {}),
@@ -1310,7 +1323,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
       };
       const drop = async (ref: Ref) => {
         if (ref === self || !state.participants[ref]) return;
-        const result = await evaluateLeave(host(), state, { from: ref, now: now() });
+        const result = await evaluateLeave(host(), state, { ...person(ref), now: now() });
         if (result.decision.allow) state = result.state;
         cursors.delete(ref);
         activeFields.delete(ref);
@@ -1387,7 +1400,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
         }
       }
     }
-    const next = structuredClone(state);
+    const next = clone(state);
     for (const p of sync.participants) {
       if (!isValidRef(p.ref)) continue;
       if (p.label !== undefined) labels.set(p.ref, p.label);
@@ -1417,7 +1430,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     state = next;
     for (const ref of Object.keys(state.participants)) {
       if (ref === self || listed.has(ref)) continue;
-      const result = await evaluateLeave(host(), state, { from: ref, now: now() });
+      const result = await evaluateLeave(host(), state, { ...person(ref), now: now() });
       if (result.decision.allow) state = result.state;
       cursors.delete(ref);
       activeFields.delete(ref);
@@ -1519,7 +1532,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
   // sent outside it, then judged again on the state as it is by then and committed.
   const follow = (target: Ref | null): Promise<Decision> => sendSerial(async () => {
     const first = await serial(async () => {
-      const result = await evaluateFollow(host(), state, { from: self, target, now: now() });
+      const result = await evaluateFollow(host(), state, { ...person(self), target, now: now() });
       if (!result.decision.allow) {
         report({ reason: result.decision.reason, status: result.decision.status, from: self, kind: "follow", stage: "sender" });
       }
@@ -1533,7 +1546,7 @@ export function createCoworkSession(options: CoworkSessionOptions): CoworkSessio
     }
     return serial(async () => {
       if (destroyed) return sent;
-      const result = await evaluateFollow(host(), state, { from: self, target, now: now() });
+      const result = await evaluateFollow(host(), state, { ...person(self), target, now: now() });
       if (result.decision.allow) commit(result);
       return result.decision;
     }, "commit own follow");

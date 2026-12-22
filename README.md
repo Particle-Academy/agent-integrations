@@ -868,6 +868,9 @@ onViewChange((path) => void live.current.reportVisit(path)); // a same-origin pa
   participant (one person shown, each other's writes skipped as their own, nobody ranked
   above anybody). The server refuses that now (`cowork.denied.ref-in-use`) and so does
   the client engine.
+- **A misspelt `consent`, `routing`, `control.mode` or `control.scope` throws** a
+  `TypeError` when the session is created, rather than run with a weaker rule than you
+  meant. Leave one out to get its default: `notify`, `server`, `baton`, `view`.
 - **Joining late, or after the presence channel was joined, is fine.** The session
   re-syncs from `GET /cowork/sessions/{id}` when it starts, on every presence
   acknowledgement and member join, and on a relayed intent from a peer it has not heard

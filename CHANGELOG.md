@@ -17,6 +17,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- **Co-work: a peer could freeze another participant's page.** A mask, view-only, limit
+  or `sharedFields` glob with several `*` could take many seconds on a long value sent by
+  a peer. Glob matching now takes time in proportion to the value; what a glob matches is
+  unchanged. Nothing to do.
+- **BREAKING: co-work, an unknown `consent`, `routing`, `control.mode` or `control.scope`
+  throws.** A misspelt mode ran with no control at all, a misspelt `consent: "accept"`
+  waited for nobody, and a misspelt `scope: "session"` meant `view`. `resolveConfig` and
+  `createCoworkSession` now throw a `TypeError` naming the setting; with
+  `useCoworkSession` it reaches your error boundary. An absent, `undefined` or `null`
+  value takes the default: `notify`, `server`, `baton`, `view`. What to do: check the
+  spelling, in lower case. `consent` is `none`, `notify` or `accept`; `routing` is
+  `server` or `direct`; `control.mode` is `free`, `ranked` or `baton`; `control.scope` is
+  `view` or `session`. For no control, write `{ mode: "free" }`.
+- **BREAKING: co-work, the engine refuses a second identity on every operation.** Only
+  joins and intents checked that the account acted for was the participant's own;
+  `evaluateActivate`, `evaluateConsent`, `evaluateEnd`, `evaluateLeave` and
+  `evaluateFollow` now refuse with `409 cowork.denied.ref-in-use`. What to do: if you call
+  these yourself, pass the `actingFor` the participant joined with. Sessions do it for
+  you.
+- **BREAKING: co-work, the size limits cover the whole intent.** What sits beside an `app`
+  intent's `payload` counts against `size.intentBytes`, `envelope.revision` must be a
+  whole number or absent on every kind, and a join route that is not text or is longer
+  than 2048 becomes `/`. What to do: nothing, unless you send extra keys beside
+  `payload`; put them inside it.
+- **Co-work: a name every JavaScript object has, such as `valueOf`, no longer counts as a
+  participant.** A peer could follow, and a host's own engine call act on, somebody who
+  was never in the session. Nothing to do.
+
 - Patch the cross-spawn development dependency tree for GHSA-ghv9-86vm-4v8m on Windows; the published package is unchanged.
 
 - Patch the Vite development dependency tree for GHSA-p4f5-76q4-ffq7; dev-server only; the published package is unchanged.
