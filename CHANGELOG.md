@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.71.0] - 2026-12-24
+
 ### Added
 
 - **`onError` on `SseRelayTransport` / `attachSseRelay`** (`onRelayError` on
