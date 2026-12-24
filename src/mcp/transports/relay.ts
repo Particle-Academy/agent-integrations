@@ -25,21 +25,25 @@ export type RelayChannel = {
 
 export class RelayTransport implements Transport {
   private server?: MicroMcpServer;
+  private closed = false;
   constructor(private channel: RelayChannel) {}
 
+  /** Bind to a server. Binding again after `close()` puts the transport back in use. */
   bindServer(server: MicroMcpServer): void {
+    this.closed = false;
     this.server = server;
   }
 
   send(message: JsonRpcMessage): void {
-    this.channel.sendToRemote(message);
+    if (!this.closed) this.channel.sendToRemote(message);
   }
 
   /**
    * Host calls this with each frame received from the remote agent. Accepts
-   * either a parsed object or a raw JSON string.
+   * either a parsed object or a raw JSON string. Does nothing after `close()`.
    */
   async deliverFromRemote(payload: JsonRpcMessage | string): Promise<void> {
+    if (this.closed) return;
     if (!this.server) throw new Error("RelayTransport has no bound server");
     const message = typeof payload === "string"
       ? (JSON.parse(payload) as JsonRpcMessage)
@@ -47,7 +51,11 @@ export class RelayTransport implements Transport {
     await this.server.receive(this, message);
   }
 
+  /** Nothing is received, run or sent afterwards. Safe to call twice. */
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.server?.detach(this);
     this.channel.onClose?.();
   }
 }

@@ -3,7 +3,7 @@ import type { Transport } from "../mcp/server";
 import type { MicroMcpServer } from "../mcp/server";
 import type { RelayChannelHandle } from "@particle-academy/fancy-cf-relay";
 import { constantTimeEqual } from "./token";
-import { emitActivity } from "../presence/registry";
+import { emitActivity, onActivity } from "../presence/registry";
 
 /**
  * SseRelayTransport — bridges the in-page MicroMcpServer to a host-app
@@ -34,6 +34,9 @@ export class SseRelayTransport implements Transport {
   private server?: MicroMcpServer;
   private es?: EventSource;
   private channel?: RelayChannelHandle;
+  /** `start()` has been called. It is set at once: connecting takes a while. */
+  private started = false;
+  /** `close()` has been called. Nothing goes in or out any more. */
   private disposed = false;
   private opts: SseRelayOptions;
   private sendQueue: JsonRpcMessage[] = [];
@@ -53,56 +56,89 @@ export class SseRelayTransport implements Transport {
     this.server = server;
   }
 
-  /** Open the receive channel. Idempotent. */
+  /**
+   * Open the receive channel. Only the first call does anything, whether or not the
+   * channel has opened by the next one: a second channel would run every call twice.
+   *
+   * That includes a start that FAILED, which leaves the state at `error`. A channel that
+   * opened, or is still trying, reconnects by itself; one that could not be created at
+   * all will not. To try again, `close()` this transport and make a new one.
+   */
   start(): void {
-    if (this.connected || this.disposed || typeof window === "undefined") return;
+    if (this.started || this.disposed || typeof window === "undefined") return;
+    this.started = true;
     this.setState("connecting");
-    // Prefer @particle-academy/fancy-cf-relay's adaptive channel (auto SSE↔
-    // long-poll with Cloudflare detection) so the receive leg survives a
-    // Cloudflare HTTP/3 (QUIC) edge that resets long-lived SSE streams. It's an
-    // OPTIONAL peer: if it isn't installed, fall back to a plain EventSource.
-    void import("@particle-academy/fancy-cf-relay")
-      .then(({ createRelayChannel }) => {
-        if (this.connected || this.disposed) return;
-        this.channel = createRelayChannel({
-          baseUrl: this.opts.baseUrl,
-          session: this.opts.sessionId,
-          token: this.opts.token,
-          transport: "auto",
-          receiveDirection: "inbound",
-          sendPath: "outbox",
-          onFrame: (raw) => this.handleInbound(raw),
-          onOpen: () => this.markOpen(),
-          onError: () => this.setState("error"),
-          fetchImpl: this.opts.fetch,
-        });
-        this.channel.start();
-      })
-      .catch(() => {
-        if (!this.disposed) this.startSse();
+    void this.openReceiveLeg();
+  }
+
+  private async openReceiveLeg(): Promise<void> {
+    try {
+      // Prefer @particle-academy/fancy-cf-relay's adaptive channel (auto SSE↔
+      // long-poll with Cloudflare detection) so the receive leg survives a
+      // Cloudflare HTTP/3 (QUIC) edge that resets long-lived SSE streams. It's an
+      // OPTIONAL peer: if it isn't installed, fall back to a plain EventSource.
+      const { createRelayChannel } = await import("@particle-academy/fancy-cf-relay");
+      if (this.disposed) return;
+      const channel = createRelayChannel({
+        baseUrl: this.opts.baseUrl,
+        session: this.opts.sessionId,
+        token: this.opts.token,
+        transport: "auto",
+        receiveDirection: "inbound",
+        sendPath: "outbox",
+        onFrame: (raw) => {
+          if (this.channel === channel) void this.handleInbound(raw);
+        },
+        onOpen: () => {
+          if (this.channel === channel) this.markOpen();
+        },
+        onError: () => {
+          if (this.channel === channel) this.setState("error");
+        },
+        fetchImpl: this.opts.fetch,
       });
+      this.channel = channel;
+      try {
+        await channel.start();
+      } finally {
+        // Closed while it was starting: it may have opened after `stop()` was called.
+        if (this.channel !== channel) channel.stop();
+      }
+    } catch {
+      this.channel?.stop();
+      this.channel = undefined;
+      if (this.disposed) return;
+      try {
+        this.startSse();
+      } catch (thrown) {
+        console.error("[relay] the receive channel could not be opened", thrown);
+        this.setState("error");
+      }
+    }
   }
 
   /** Fallback receive leg: a plain EventSource (no fancy-cf-relay installed). */
   private startSse(): void {
-    if (this.connected || this.disposed) return;
     const url = `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/events?token=${encodeURIComponent(this.opts.token)}`;
     const es = new EventSource(url, { withCredentials: false });
     this.es = es;
     es.addEventListener("open", () => this.markOpen());
-    es.addEventListener("mcp", (ev: MessageEvent) => this.handleInbound(ev.data));
+    es.addEventListener("mcp", (ev: MessageEvent) => void this.handleInbound(ev.data));
     es.addEventListener("error", () => this.setState("error")); // EventSource auto-reconnects
   }
 
   /** Mark the channel live + flush any queued outbound frames. */
   private markOpen(): void {
+    if (this.disposed) return;
     this.connected = true;
     this.setState("open");
     const queued = this.sendQueue.splice(0);
     for (const msg of queued) this.postOut(msg);
   }
 
+  /** Send a frame, or keep it until the channel opens. Does nothing after `close()`. */
   send(message: JsonRpcMessage): void {
+    if (this.disposed) return;
     if (!this.connected) {
       this.sendQueue.push(message);
       return;
@@ -110,13 +146,22 @@ export class SseRelayTransport implements Transport {
     this.postOut(message);
   }
 
+  /**
+   * Stop for good: nothing is received, run or sent afterwards. A call that is already
+   * running in a tool finishes, but its answer is not sent. Safe to call twice.
+   */
   close(): void {
+    if (this.disposed) return;
     this.disposed = true;
-    this.channel?.stop();
+    this.connected = false;
+    this.sendQueue.length = 0;
+    const channel = this.channel;
     this.channel = undefined;
+    channel?.stop();
     this.es?.close();
     this.es = undefined;
-    this.connected = false;
+    // Calls close() back, which has nothing left to do.
+    this.server?.detach(this);
     this.peers.clear();
     this.notifyPeers();
     this.setState("closed");
@@ -156,9 +201,10 @@ export class SseRelayTransport implements Transport {
   /**
    * For relays that wrap each frame with auth metadata: hosts can call this
    * directly when a frame arrives via a non-SSE path. The transport will
-   * dispatch it to the bound server.
+   * dispatch it to the bound server. Does nothing after `close()`.
    */
   async deliverFromRemote(payload: JsonRpcMessage | string, token?: string): Promise<void> {
+    if (this.disposed) return;
     if (token !== undefined && !constantTimeEqual(token, this.expectedToken)) return;
     if (!this.server) throw new Error("SseRelayTransport has no bound server");
     const message: JsonRpcMessage = typeof payload === "string" ? JSON.parse(payload) : payload;
@@ -180,7 +226,7 @@ export class SseRelayTransport implements Transport {
   }
 
   private async handleInbound(raw: string): Promise<void> {
-    if (!this.server) return;
+    if (!this.server || this.disposed) return;
     let message: JsonRpcMessage;
     try {
       message = JSON.parse(raw);
@@ -191,6 +237,7 @@ export class SseRelayTransport implements Transport {
       const subscriberId = String((message.params as { subscriberId?: unknown } | undefined)?.subscriberId ?? "peer");
       this.peers.add(subscriberId);
       this.notifyPeers();
+      if (this.disposed) return;
       emitActivity({
         agentId: "agent",
         agentName: "Agent",
@@ -206,7 +253,7 @@ export class SseRelayTransport implements Transport {
       const subscriberId = String((message.params as { subscriberId?: unknown } | undefined)?.subscriberId ?? "peer");
       this.peers.delete(subscriberId);
       this.notifyPeers();
-      if (this.peers.size === 0) {
+      if (this.peers.size === 0 && !this.disposed) {
         emitActivity({
           agentId: "agent",
           agentName: "Agent",
@@ -223,8 +270,13 @@ export class SseRelayTransport implements Transport {
   }
 
   private setState(state: RelayState): void {
+    if (this.state === "closed") return;
     this.state = state;
-    for (const l of this.listeners) l(state);
+    for (const l of this.listeners) {
+      // A listener changed it again, and everyone has been told the newer state.
+      if (this.state !== state) return;
+      l(state);
+    }
   }
 }
 
@@ -237,25 +289,16 @@ export function attachSseRelay(server: MicroMcpServer, options: SseRelayOptions)
   transport.start();
 
   // Forward in-process agent activity events out over the relay so external
-  // subscribers can render presence indicators in real time. Uses a dynamic
-  // import so the relay doesn't hard-depend on the presence module if it's
-  // tree-shaken out.
-  import("../presence/registry").then(({ onActivity }) => {
-    const off = onActivity((event) => {
-      transport.send({
-        jsonrpc: "2.0",
-        method: "notifications/agent_activity",
-        params: event as any,
-      });
+  // subscribers can render presence indicators in real time.
+  const off = onActivity((event) => {
+    transport.send({
+      jsonrpc: "2.0",
+      method: "notifications/agent_activity",
+      params: event as any,
     });
-    // Tear down the subscription when the transport closes.
-    const origClose = transport.close.bind(transport);
-    transport.close = () => {
-      off();
-      origClose();
-    };
-  }).catch(() => {
-    // Presence module unavailable — silently no-op (relay still works).
+  });
+  transport.onStateChange((state) => {
+    if (state === "closed") off();
   });
 
   return transport;

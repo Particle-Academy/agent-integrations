@@ -77,6 +77,10 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
 
   const serverRef = useRef<MicroMcpServer | null>(null);
   const relayRef = useRef<SseRelayTransport | null>(null);
+  // A start that is waiting for the relay. Until it is answered there is no relay to
+  // close, so stopping withdraws this instead.
+  const startingRef = useRef<{ wanted: boolean; done: Promise<void> } | null>(null);
+  const sessionRef = useRef<SessionDescriptor | null>(null);
   const detachInProc = useRef<(() => void) | null>(null);
   const disposeBridge = useRef<(() => void) | null>(null);
 
@@ -101,6 +105,8 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
     serverRef.current = server;
 
     return () => {
+      if (startingRef.current) startingRef.current.wanted = false;
+      startingRef.current = null;
       relayRef.current?.close();
       relayRef.current = null;
       disposeBridge.current?.();
@@ -110,41 +116,64 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const startShare = useCallback(async () => {
-    const server = serverRef.current;
-    if (!server || relayRef.current) return;
-    const descriptor = createSessionDescriptor();
+  const unregister = (descriptor: SessionDescriptor) => {
     const csrf = options.csrfToken?.() ?? "";
-    const response = await fetch(`${relayBaseUrl}/register`, {
+    void fetch(`${relayBaseUrl}/${descriptor.id}/unregister?token=${encodeURIComponent(descriptor.token)}`, {
       method: "POST",
       headers: { "content-type": "application/json", "x-csrf-token": csrf },
-      body: JSON.stringify({ session: descriptor.id, token: descriptor.token }),
+    }).catch(() => {});
+  };
+
+  const startShare = useCallback((): Promise<void> => {
+    const server = serverRef.current;
+    if (!server || relayRef.current) return Promise.resolve();
+    if (startingRef.current) return startingRef.current.done;
+
+    const attempt = { wanted: true, done: Promise.resolve() };
+    startingRef.current = attempt;
+    const run = async () => {
+      const descriptor = createSessionDescriptor();
+      const csrf = options.csrfToken?.() ?? "";
+      const response = await fetch(`${relayBaseUrl}/register`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "x-csrf-token": csrf },
+        body: JSON.stringify({ session: descriptor.id, token: descriptor.token }),
+      });
+      if (!response.ok) {
+        throw new Error(`Relay registration failed (${response.status})`);
+      }
+      if (!attempt.wanted) {
+        // Stopped or unmounted meanwhile. The relay knows the session; end it there too.
+        unregister(descriptor);
+        return;
+      }
+      const relay = attachSseRelay(server, { baseUrl: relayBaseUrl, sessionId: descriptor.id, token: descriptor.token });
+      relay.onStateChange(setRelayState);
+      relay.onPeersChange(setAgentCount);
+      relayRef.current = relay;
+      sessionRef.current = descriptor;
+      setSession(descriptor);
+    };
+    attempt.done = run().finally(() => {
+      if (startingRef.current === attempt) startingRef.current = null;
     });
-    if (!response.ok) {
-      throw new Error(`Relay registration failed (${response.status})`);
-    }
-    const relay = attachSseRelay(server, { baseUrl: relayBaseUrl, sessionId: descriptor.id, token: descriptor.token });
-    relay.onStateChange(setRelayState);
-    relay.onPeersChange(setAgentCount);
-    relayRef.current = relay;
-    setSession(descriptor);
+    return attempt.done;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [relayBaseUrl, options]);
 
   const stopShare = useCallback(() => {
-    const current = session;
+    if (startingRef.current) startingRef.current.wanted = false;
+    startingRef.current = null;
+    const current = sessionRef.current;
+    sessionRef.current = null;
     relayRef.current?.close();
     relayRef.current = null;
     setRelayState("idle");
     setAgentCount(0);
     setSession(null);
-    if (current) {
-      const csrf = options.csrfToken?.() ?? "";
-      void fetch(`${relayBaseUrl}/${current.id}/unregister?token=${encodeURIComponent(current.token)}`, {
-        method: "POST",
-        headers: { "content-type": "application/json", "x-csrf-token": csrf },
-      }).catch(() => {});
-    }
-  }, [relayBaseUrl, options, session]);
+    if (current) unregister(current);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [relayBaseUrl, options]);
 
   const observeUser = useCallback((event: CoBrowseUserEvent) => {
     const label =

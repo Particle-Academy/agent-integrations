@@ -11,6 +11,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.1] — 2026-12-24
+
+A security patch for the 0.4 line.
+
+### Security
+
+- **An agent could keep running tools after sharing was stopped.** Calling `start()` on a
+  relay transport that was still connecting opened a second channel, and `close()` closed
+  only the last one. The first stayed open and went on running the agent's calls; while
+  both were open, every call ran twice. `attachSseRelay()` already calls `start()`, so a
+  host that called it again was affected. Upgrade; nothing else to do.
+- `useCoBrowseSession` and `SharedWhiteboard`: stopping (the hook) or unmounting while the
+  relay was still answering the registration left a relay open that nothing could close,
+  and so did starting twice. Unmounting a shared `SharedWhiteboard` never closed its
+  relay. Upgrade; nothing else to do.
+- After `close()`, `SseRelayTransport`, `RelayTransport` and `InProcessTransport` run no
+  tool and send nothing, whatever still arrives: late frames, answers of calls that were
+  running, frames waiting for the channel to open. They also leave the server. A POST that
+  was already on its way is not taken back.
+- If you connect `createRelayChannel()` from `@particle-academy/fancy-cf-relay` to a
+  `RelayTransport` yourself, upgrade that package too, to 0.1.4 or 0.3.1.
+
+### Changed
+
+- `SseRelayTransport.start()` works once. If the channel cannot be created at all, the
+  state becomes `error` and another `start()` does nothing: close the transport and attach
+  a new one. A connection that drops still reconnects by itself.
+
 ## [0.36.0] — 2026-08-03
 
 ### Added
