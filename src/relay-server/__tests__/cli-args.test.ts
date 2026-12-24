@@ -123,6 +123,19 @@ describe("the same precedence for every other setting", () => {
     for (const bad of ["-1", "1.5", "many"]) expect(parseRelayArgs(["--max-held-frames", bad], {}).ok).toBe(false);
   });
 
+  it("max queued bytes: 1 MiB per session and 32 MiB in all, or the flag, or the env var", () => {
+    expect(ok([])).toMatchObject({ maxQueuedBytesPerSession: 1_048_576, maxQueuedBytes: 33_554_432 });
+    expect(ok([], { MAX_QUEUED_BYTES_PER_SESSION: "10", MAX_QUEUED_BYTES: "20" })).toMatchObject({
+      maxQueuedBytesPerSession: 10,
+      maxQueuedBytes: 20,
+    });
+    expect(ok(["--max-queued-bytes-per-session", "1", "--max-queued-bytes", "2"])).toMatchObject({
+      maxQueuedBytesPerSession: 1,
+      maxQueuedBytes: 2,
+    });
+    expect(parseRelayArgs(["--max-queued-bytes", "32MB"], {}).ok).toBe(false);
+  });
+
   it("rejects an invalid port", () => {
     expect(parseRelayArgs(["--port", "nope"], {}).ok).toBe(false);
     expect(parseRelayArgs([], { PORT: "-1" }).ok).toBe(false);

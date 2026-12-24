@@ -25,15 +25,18 @@ export type RelayCliConfig = {
   ttlMs: number;
   /** Frames held per session and direction while nobody reads them. */
   maxHeldFrames: number;
+  /** Bytes of frames that may wait in one session, and in the whole relay. */
+  maxQueuedBytesPerSession: number;
+  maxQueuedBytes: number;
   cors: CorsPolicy;
-  sources: { port: SettingSource; host: SettingSource; prefix: SettingSource; ttlMs: SettingSource; maxHeldFrames: SettingSource; cors: SettingSource };
+  sources: Record<Key, SettingSource>;
   warnings: string[];
   help: boolean;
 };
 
 export type ParseResult = { ok: true; config: RelayCliConfig } | { ok: false; error: string };
 
-type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "cors";
+type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors";
 
 const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
   port: { flag: "--port", env: "PORT", fallback: "8787" },
@@ -44,6 +47,12 @@ const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
   prefix: { flag: "--prefix", env: "PREFIX", fallback: "" },
   ttlMs: { flag: "--ttl-ms", env: "TTL_MS", fallback: String(4 * 60 * 60 * 1000) },
   maxHeldFrames: { flag: "--max-held-frames", env: "MAX_HELD_FRAMES", fallback: "64" },
+  maxQueuedBytesPerSession: {
+    flag: "--max-queued-bytes-per-session",
+    env: "MAX_QUEUED_BYTES_PER_SESSION",
+    fallback: String(1024 * 1024),
+  },
+  maxQueuedBytes: { flag: "--max-queued-bytes", env: "MAX_QUEUED_BYTES", fallback: String(32 * 1024 * 1024) },
   cors: { flag: "--cors", env: "CORS_ALLOW_ORIGIN", fallback: "*" },
 };
 
@@ -106,9 +115,12 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
     return { ok: false, error: `invalid ${named("ttlMs")}: ${raw.ttlMs}` };
   }
 
-  const maxHeldFrames = Number(raw.maxHeldFrames);
-  if (!Number.isInteger(maxHeldFrames) || maxHeldFrames < 0) {
-    return { ok: false, error: `invalid ${named("maxHeldFrames")}: ${raw.maxHeldFrames}` };
+  const limits = { maxHeldFrames: 0, maxQueuedBytesPerSession: 0, maxQueuedBytes: 0 };
+  for (const key of Object.keys(limits) as (keyof typeof limits)[]) {
+    limits[key] = Number(raw[key]);
+    if (!Number.isInteger(limits[key]) || limits[key] < 0) {
+      return { ok: false, error: `invalid ${named(key)}: ${raw[key]}` };
+    }
   }
 
   let cors: CorsPolicy;
@@ -139,7 +151,7 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
       host: raw.host,
       prefix: raw.prefix,
       ttlMs,
-      maxHeldFrames,
+      ...limits,
       cors,
       sources: sources as RelayCliConfig["sources"],
       warnings,

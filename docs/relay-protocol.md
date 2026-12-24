@@ -81,8 +81,9 @@ route. `401` means a wrong or missing token on a live session. An SSE leg open
 when its session ends is closed by the relay.
 
 **A frame sent while nobody listens is held**, for the first subscriber that arrives on
-that side and for it only. A relay holds a bounded number (64 per session and direction by
-default) and drops the oldest first. A reply whose asker is known is held for that client.
+that side and for it only. A relay holds a bounded number and drops the oldest first (the
+Node relay: 64 per session and direction, and 1 MiB per session together with what its
+subscribers have not read yet). A reply whose asker is known is held for that client.
 When a stream closes, the frames it was never sent are held again, unless another
 subscriber has them. A frame that may have reached a client is never sent again.
 
@@ -90,10 +91,10 @@ subscriber has them. A frame that may have reached a client is never sent again.
 `Retry-After` in seconds. That frame is not queued, so sending it again is safe. It is the
 only answer that is: after a network error, a timeout or any other status the frame may
 have been accepted, and a sender must not repeat it. Keep your order: a later frame waits
-behind one being retried. The PHP relay sends this answer; the bundled Node relay keeps
-its queues in memory and never has to. A relay on another origin must also send
-`Access-Control-Expose-Headers: Retry-After`, or the browser cannot read the delay and
-uses its own.
+behind one being retried. The PHP relay sends this answer when its queues stay locked too
+long, the Node relay when it is full. A relay on another origin must also send
+`Access-Control-Expose-Headers: Retry-After`, as the Node relay does, or the browser cannot
+read the delay and uses its own.
 
 ## Multiple clients, and who sees a reply
 

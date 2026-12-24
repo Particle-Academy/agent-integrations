@@ -24,6 +24,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Relay server: `maxHeldFrames` (default 64, `0` holds none), as `--max-held-frames` /
   `MAX_HELD_FRAMES` on the command line, and `requeue(frame)` on what `subscribe()`
   returns, for an adapter that took a frame and could not write it.
+- Relay server: `maxQueuedBytesPerSession` (default 1 MiB) and `maxQueuedBytes` (default
+  32 MiB for the whole relay), as `--max-queued-bytes-per-session` /
+  `MAX_QUEUED_BYTES_PER_SESSION` and `--max-queued-bytes` / `MAX_QUEUED_BYTES`;
+  `retryAfterSeconds` (default 1); and on `RelayBroker`, `queuedBytes` and `accept()`,
+  which is `inbox` / `outbox` with the reason a frame was not accepted.
 
 ### Changed
 
@@ -42,12 +47,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not run twice. Upgrade; nothing else to do.
 - **Relay server: a frame sent while nobody listened was dropped, and its sender told
   `ok`.** It is now held for the first subscriber that arrives on that side. A reply
-  is held for the client that asked and given to no other. Upgrade the relay. If you run
-  it in public, `maxHeldFrames` times 256 KB is what each side of a session can make it hold.
+  is held for the client that asked and given to no other. Upgrade the relay.
 - **Relay server: a stream that closed took its unread frames with it.** They are held
   again when nobody else has them. A frame that may have been written is never sent again.
+- Relay server: a page on another origin can read `Retry-After`
+  (`Access-Control-Expose-Headers`).
 - `SharedWhiteboard` subscribed to its session twice, and the stream that only fills the
   activity log could take a frame from the one that runs it. It subscribes once now.
+
+### Security
+
+- **Relay server: anyone who could reach it could fill its memory.** `register` asks for
+  no credentials, and the unread frames of a subscriber that stopped reading piled up
+  without limit. The frames waiting in one session, and in the whole relay, are now
+  limited in bytes. A session over its limit loses its own oldest frames. When the relay
+  is full, a frame that would have to wait is refused with `503 relay_busy`, which this
+  version's senders repeat; a reader that is connected and waiting is still served.
+  Frames still unread when a session ends are dropped with it. Upgrade the relay. If a
+  session of yours legitimately has more than 1 MiB waiting, raise
+  `maxQueuedBytesPerSession`. If you call `inbox()` or `outbox()` yourself, `false` can
+  now also mean the relay was full: `accept()` tells you.
 
 ## [0.70.1] - 2026-12-22
 

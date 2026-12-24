@@ -65,6 +65,8 @@ export type NodeRelayOptions = RelayBrokerOptions & {
    * — pair that with a loopback bind.
    */
   allowedOrigins?: string[];
+  /** The `Retry-After` of a `503 relay_busy`, in seconds. Default 1. */
+  retryAfterSeconds?: number;
 };
 
 export type NodeHandler = (req: IncomingMessage, res: ServerResponse) => unknown | Promise<unknown>;
@@ -94,6 +96,8 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       ? parseCorsOrigins(opts.allowedOrigins)
       : parseCorsOrigins(opts.corsAllowOrigin ?? "*");
 
+  const retryAfterSeconds = Math.max(0, Math.ceil(opts.retryAfterSeconds ?? 1));
+
   function setCorsHeaders(res: ServerResponse, req?: IncomingMessage) {
     if (cors.kind === "list") {
       // The answer depends on who asked, so say so to every cache in between —
@@ -109,6 +113,8 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
     // `authorization` is forward-compat for a header-borne session token.
     res.setHeader("access-control-allow-headers", "content-type, x-csrf-token, accept, authorization");
+    // Without this a page on another origin cannot read how long to wait on a 503.
+    res.setHeader("access-control-expose-headers", "Retry-After");
     res.setHeader("access-control-max-age", "86400");
   }
 
@@ -222,10 +228,13 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       // broadcast, which is the only thing that can work for it.
       const client = getQuery(req).get("client") ?? undefined;
 
-      const ok = direction === "inbound"
-        ? broker.inbox(session, token, body, { client })
-        : broker.outbox(session, token, body);
-      return json(res, ok ? 200 : 401, ok ? { ok: true } : { error: "invalid_token_or_frame" });
+      const result = broker.accept(session, token, direction, body, { client });
+      if (!result.ok && result.reason === "relay_busy") {
+        // Not accepted, so sending it again is safe. The PHP relay's answer.
+        res.setHeader("retry-after", String(retryAfterSeconds));
+        return json(res, 503, { error: "relay_busy" });
+      }
+      return json(res, result.ok ? 200 : 401, result.ok ? { ok: true } : { error: "invalid_token_or_frame" });
     };
   }
 

@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { FrameLedger, type FrameList, type QueuedFrame } from "./frame-ledger";
 
 /**
  * RelayBroker — pure logic for the SSE+POST tunnel described in
@@ -60,22 +61,22 @@ export type Subscriber = {
   ended?: boolean;
 };
 
-/**
- * A frame waiting to be read.
- *
- * `to` is the client a REPLY belongs to, when the broker knows it. It travels with
- * the frame because the record of who asked is used up when the reply is routed.
- */
-type QueuedFrame = { payload: string; to: string | null };
-
-/** A subscriber as the broker keeps it: {@link Subscriber}, with frames that know their owner. */
+/** A subscriber as the broker keeps it: {@link Subscriber}, with a queue that is accounted for. */
 type LiveSubscriber = Omit<Subscriber, "queue" | "resolveNext"> & {
-  queue: QueuedFrame[];
+  queue: FrameList;
   /** Wakes a stream parked on an empty queue. */
   wake: (() => void) | null;
 };
 
 const DEFAULT_MAX_HELD_FRAMES = 64;
+
+/** Four frames of the largest size the HTTP adapter takes. */
+const DEFAULT_MAX_QUEUED_BYTES_PER_SESSION = 1024 * 1024;
+const DEFAULT_MAX_QUEUED_BYTES = 32 * 1024 * 1024;
+
+/** A limit from an option: whole, never negative, the default when it is not a number. */
+const limit = (value: number | undefined, fallback: number): number =>
+  value === undefined || Number.isNaN(value) ? fallback : Math.max(0, Math.floor(value));
 
 export type RelayBrokerOptions = {
   /** Sessions auto-expire after this many ms of inactivity. Default 4h. */
@@ -92,10 +93,22 @@ export type RelayBrokerOptions = {
   /**
    * How many frames to hold per session and direction while nobody is there to
    * read them, for the first subscriber that arrives. Beyond it the oldest is
-   * dropped. Default 64, the PHP relay's number; `0` holds none. A frame is at
-   * most 256 KB over HTTP, so this also bounds the memory a session can take.
+   * dropped. Default 64, the PHP relay's number; `0` holds none.
    */
   maxHeldFrames?: number;
+  /**
+   * How many bytes of frames may wait in one session, both directions together:
+   * held ones and the unread queues of its subscribers. Beyond it the session's
+   * oldest frames are dropped. Default 1 MiB. Counted as UTF-8 plus 256 bytes per
+   * queue a frame is in; a frame in several queues has its text counted once.
+   */
+  maxQueuedBytesPerSession?: number;
+  /**
+   * The same for the whole relay. Default 32 MiB. When it is reached a frame that
+   * would have to wait is refused (`relay_busy`), and nobody's frames are dropped to
+   * make room. One whose readers are all waiting for it goes through regardless.
+   */
+  maxQueuedBytes?: number;
   /** Bring-your-own storage layer (redis, etc.). Defaults to in-memory. */
   store?: Store;
 };
@@ -134,7 +147,10 @@ export class RelayBroker {
   private subs: Map<string, Map<Direction, Map<string, LiveSubscriber>>> = new Map();
 
   /** Per-session, per-direction frames nobody was there to read. Oldest first. */
-  private held: Map<string, Map<Direction, QueuedFrame[]>> = new Map();
+  private held: Map<string, Map<Direction, FrameList>> = new Map();
+
+  /** Counts every waiting frame, held or queued. */
+  private readonly ledger: FrameLedger;
 
   /** Per-session map of JSON-RPC request id -> the client that asked. */
   private callers: Map<string, Map<string, string>> = new Map();
@@ -143,8 +159,11 @@ export class RelayBroker {
   constructor(opts: RelayBrokerOptions = {}) {
     this.ttlMs = opts.ttlMs ?? 4 * 60 * 60 * 1000; // 4h
     this.pollIdleMs = opts.pollIdleMs ?? 60_000;
-    const maxHeld = opts.maxHeldFrames ?? DEFAULT_MAX_HELD_FRAMES;
-    this.maxHeldFrames = Number.isNaN(maxHeld) ? DEFAULT_MAX_HELD_FRAMES : Math.max(0, Math.floor(maxHeld));
+    this.maxHeldFrames = limit(opts.maxHeldFrames, DEFAULT_MAX_HELD_FRAMES);
+    this.ledger = new FrameLedger(
+      limit(opts.maxQueuedBytesPerSession, DEFAULT_MAX_QUEUED_BYTES_PER_SESSION),
+      limit(opts.maxQueuedBytes, DEFAULT_MAX_QUEUED_BYTES),
+    );
     this.store = opts.store ?? new MemoryStore();
     const tick = opts.reapIntervalMs ?? 60_000;
     if (tick > 0) {
@@ -156,11 +175,17 @@ export class RelayBroker {
     }
   }
 
+  /** Bytes of frames waiting right now, as `maxQueuedBytes` counts them. */
+  get queuedBytes(): number {
+    return this.ledger.bytes;
+  }
+
   dispose() {
     if (this.reaper) clearInterval(this.reaper);
     for (const id of [...this.subs.keys()]) this.endSubscribers(id);
     this.subs.clear();
     this.held.clear();
+    this.ledger.dropAll();
     this.callers.clear();
   }
 
@@ -242,27 +267,37 @@ export class RelayBroker {
     this.endSubscribers(id);
     this.subs.delete(id);
     this.held.delete(id);
+    this.ledger.drop(id);
     this.callers.delete(id);
   }
 
-  /** Push a frame onto the inbound queue (external agent → browser). */
+  /** Push a frame onto the inbound queue (external agent → browser). `false`: not accepted. */
   inbox(id: string, token: string, payload: string, opts: { client?: string } = {}): boolean {
-    if (!this.validate(id, token)) return false;
-    if (!this.isFrame(payload)) return false;
-
-    // Remember WHO asked, so the reply can go back to them alone.
-    if (opts.client !== undefined) {
-      this.rememberCaller(id, payload, opts.client);
-    }
-
-    this.fanOut(id, "inbound", payload);
-    return true;
+    return this.accept(id, token, "inbound", payload, opts).ok;
   }
 
-  /** Push a frame onto the outbound queue (browser server → external agents). */
+  /** Push a frame onto the outbound queue (browser server → external agents). `false`: not accepted. */
   outbox(id: string, token: string, payload: string): boolean {
-    if (!this.validate(id, token)) return false;
-    if (!this.isFrame(payload)) return false;
+    return this.accept(id, token, "outbound", payload).ok;
+  }
+
+  /**
+   * `inbox` or `outbox`, saying WHY a frame was not accepted.
+   *
+   * `relay_busy` is the one a sender may repeat: the relay had no room for the frame
+   * and kept nothing of it. Over HTTP it is a `503` with `Retry-After`.
+   */
+  accept(id: string, token: string, direction: Direction, payload: string, opts: { client?: string } = {}): AcceptResult {
+    const auth = this.check(id, token);
+    if (!auth.ok) return auth;
+    if (!this.isFrame(payload)) return { ok: false, reason: "invalid_frame" };
+
+    if (direction === "inbound") {
+      if (!this.fanOut(id, "inbound", payload)) return { ok: false, reason: "relay_busy" };
+      // Remember WHO asked, so the reply can go back to them alone.
+      if (opts.client !== undefined) this.rememberCaller(id, payload, short(opts.client));
+      return { ok: true };
+    }
 
     // A RESPONSE goes to the caller. A NOTIFICATION goes to everyone.
     //
@@ -278,13 +313,15 @@ export class RelayBroker {
     // would break the collaboration this exists to serve.
     const target = this.callerFor(id, payload);
 
-    if (target === null) {
-      this.fanOut(id, "outbound", payload);
-      return true;
-    }
+    const accepted = target === null ? this.fanOut(id, "outbound", payload) : this.fanOutTo(id, "outbound", payload, target);
+    if (!accepted) return { ok: false, reason: "relay_busy" };
 
-    this.fanOutTo(id, "outbound", payload, target);
-    return true;
+    // CONSUMED, now that the reply is on its way. Correlation is not a standing
+    // subscription: leaving it would let a replayed frame with the same id be
+    // delivered again, and would make the map a slow leak on a long session. A
+    // refused reply keeps it, or sending that reply again would reach nobody.
+    if (target) this.callers.get(id)?.delete(this.replyKey(payload));
+    return { ok: true };
   }
 
   /**
@@ -301,9 +338,9 @@ export class RelayBroker {
     const subscriber: LiveSubscriber = {
       id: subscriberId,
       direction,
-      queue: [],
+      queue: this.ledger.list(id),
       wake: null,
-      client: opts.client,
+      client: short(opts.client),
     };
     this.addSubscriber(id, subscriber);
     if (direction === "outbound") this.announcePeer(id, "notifications/peer_joined", subscriberId);
@@ -342,7 +379,7 @@ data: …`). */
       },
       requeue: (frame: string) => {
         if (last?.payload !== frame || subscriber.ended) return;
-        subscriber.queue.unshift(last);
+        subscriber.queue.insert([last]);
         last = undefined;
       },
     };
@@ -391,9 +428,9 @@ data: …`). */
       subscriber = {
         id: subscriberId,
         direction,
-        queue: [],
+        queue: this.ledger.list(id),
         wake: null,
-        client: opts.client,
+        client: short(opts.client),
         poll: { lastSeen: Date.now(), parked: 0, wakers: new Set() },
       };
       this.addSubscriber(id, subscriber);
@@ -429,7 +466,7 @@ data: …`). */
           // An aborted poll takes NOTHING: its response will never be read, and
           // a frame handed to it would be a frame nobody receives.
           if (signal?.aborted) return [];
-          taken = subscriber.queue.splice(0);
+          taken = subscriber.queue.takeAll();
           return taken.map((frame) => frame.payload);
         } finally {
           state.parked--;
@@ -438,8 +475,9 @@ data: …`). */
       },
       requeue: (frames: string[]) => {
         if (frames.length === 0 || subscriber.ended) return;
-        const back = frames.map((payload) => taken.find((frame) => frame.payload === payload) ?? { payload, to: null });
-        subscriber.queue.unshift(...back);
+        subscriber.queue.insert(taken.filter((frame) => frames.includes(frame.payload)));
+        taken = [];
+        this.ledger.trim(id);
       },
     };
   }
@@ -471,30 +509,30 @@ data: …`). */
     // client. One whose asker is not known goes out only while nobody on the
     // session identifies itself; otherwise it belongs to nobody, and is dropped.
     const scoped = this.anyIdentifiedSubscriber(sessionId);
-    const waiting: QueuedFrame[] = [];
-    for (const frame of held) {
+    for (const frame of held.takeAll()) {
       if (frame.to !== null) {
-        (frame.to === sub.client ? sub.queue : waiting).push(frame);
+        (frame.to === sub.client ? sub.queue : held).push(frame);
       } else if (!scoped || !this.isReply(frame.payload)) {
         sub.queue.push(frame);
       }
     }
-    this.setHeld(sessionId, sub.direction, waiting);
   }
 
-  private setHeld(sessionId: string, direction: Direction, frames: QueuedFrame[]): void {
-    const kept = this.maxHeldFrames === 0 ? [] : frames.slice(-this.maxHeldFrames);
+  /** Hold frames for the first subscriber to arrive, dropping the oldest beyond the limit. */
+  private hold(sessionId: string, direction: Direction, frames: QueuedFrame[]): void {
+    if (this.maxHeldFrames === 0 || frames.length === 0) return;
     let byDir = this.held.get(sessionId);
-    if (kept.length === 0) {
-      byDir?.delete(direction);
-      if (byDir?.size === 0) this.held.delete(sessionId);
-      return;
-    }
     if (!byDir) {
       byDir = new Map();
       this.held.set(sessionId, byDir);
     }
-    byDir.set(direction, kept);
+    let list = byDir.get(direction);
+    if (!list) {
+      list = this.ledger.list(sessionId);
+      byDir.set(direction, list);
+    }
+    list.insert(frames);
+    while (list.length > this.maxHeldFrames) list.shift();
   }
 
   /**
@@ -524,7 +562,7 @@ data: …`). */
       if (!oldest.done) byId.delete(oldest.value);
     }
 
-    byId.set(String(frame.id), client);
+    byId.set(short(String(frame.id)), client);
   }
 
   /**
@@ -539,7 +577,7 @@ data: …`). */
     if (!this.isReply(payload)) return null;
 
     const byId = this.callers.get(sessionId);
-    const key = String(this.parseFrame(payload)?.id);
+    const key = this.replyKey(payload);
 
     // LEGACY MODE is decided by whether any subscriber IDENTIFIED ITSELF, not
     // by whether a correlation happens to have been recorded yet.
@@ -560,14 +598,11 @@ data: …`). */
       if (!nobodyThere || !byId?.has(key)) return null;
     }
 
-    const client = byId?.get(key);
+    return byId?.get(key) ?? "";
+  }
 
-    // CONSUMED. Correlation is not a standing subscription: leaving it would
-    // let a replayed frame with the same id be delivered again, and would make
-    // the map a slow leak on a long session.
-    byId?.delete(key);
-
-    return client ?? "";
+  private replyKey(payload: string): string {
+    return short(String(this.parseFrame(payload)?.id));
   }
 
   /**
@@ -607,14 +642,14 @@ data: …`). */
   }
 
   /** Deliver to the subscribers of one client only. */
-  private fanOutTo(sessionId: string, direction: Direction, payload: string, client: string) {
+  private fanOutTo(sessionId: string, direction: Direction, payload: string, client: string): boolean {
     // The empty string is a reply nobody is on record as asking for. It has no
     // reader to wait for.
-    if (client !== "") this.sendOrHold(sessionId, direction, { payload, to: client });
+    return client === "" || this.sendOrHold(sessionId, direction, this.ledger.frame(payload, client));
   }
 
-  private fanOut(sessionId: string, direction: Direction, payload: string) {
-    this.sendOrHold(sessionId, direction, { payload, to: null });
+  private fanOut(sessionId: string, direction: Direction, payload: string): boolean {
+    return this.sendOrHold(sessionId, direction, this.ledger.frame(payload, null));
   }
 
   /** The subscribers a frame is for. */
@@ -629,13 +664,22 @@ data: …`). */
    * It used to be discarded when nobody was there, after its sender was told
    * `{ok: true}`: an agent that posted `initialize` before the page's receive leg
    * had connected waited for a reply that could never come.
+   *
+   * `false` when the relay has no room to keep it. Nobody got it then, so the sender
+   * may repeat it. When every reader is waiting for a frame it is gone again at once
+   * and needs no room: a relay full of other people's frames still serves them.
    */
-  private sendOrHold(sessionId: string, direction: Direction, frame: QueuedFrame) {
+  private sendOrHold(sessionId: string, direction: Direction, frame: QueuedFrame): boolean {
     const readers = this.readersOf(sessionId, direction, frame);
+    if (readers.length === 0 && this.maxHeldFrames === 0) return true;
+
+    const passing = readers.length > 0 && readers.every((sub) => sub.wake !== null || !!sub.poll?.wakers.size);
+    if (!passing && !this.ledger.hasRoom(frame, Math.max(1, readers.length))) return false;
+
     for (const sub of readers) this.deliver(sub, frame);
-    if (readers.length === 0) {
-      this.setHeld(sessionId, direction, [...(this.held.get(sessionId)?.get(direction) ?? []), frame]);
-    }
+    if (readers.length === 0) this.hold(sessionId, direction, [frame]);
+    if (!passing) this.ledger.trim(sessionId);
+    return true;
   }
 
   /**
@@ -656,7 +700,7 @@ data: …`). */
     if (sub.poll) for (const wake of [...sub.poll.wakers]) wake();
   }
 
-  /** Tell the page (the inbound side) that an agent arrived or left. */
+  /** Tell the page (the inbound side) that an agent arrived or left. Lost when the relay is full. */
   private announcePeer(sessionId: string, method: "notifications/peer_joined" | "notifications/peer_left", subscriberId: string) {
     this.fanOut(sessionId, "inbound", JSON.stringify({ jsonrpc: "2.0", method, params: { subscriberId, ts: Date.now() } }));
   }
@@ -700,11 +744,9 @@ data: …`). */
     if (!dir || dir.get(sub.id) !== sub) return;
     dir.delete(sub.id);
 
-    const unread = sub.queue.splice(0).filter((frame) => this.readersOf(sessionId, sub.direction, frame).length === 0);
-    if (unread.length > 0) {
-      // Anything already held came later.
-      this.setHeld(sessionId, sub.direction, [...unread, ...(this.held.get(sessionId)?.get(sub.direction) ?? [])]);
-    }
+    const unread = sub.queue.takeAll().filter((frame) => this.readersOf(sessionId, sub.direction, frame).length === 0);
+    this.hold(sessionId, sub.direction, unread);
+    sub.queue.close();
     if (sub.direction === "outbound") this.announcePeer(sessionId, "notifications/peer_left", sub.id);
   }
 
@@ -768,6 +810,10 @@ data: …`). */
   }
 }
 
+export type AcceptResult =
+  | { ok: true }
+  | { ok: false; reason: "invalid_token" | "session_gone" | "invalid_frame" | "relay_busy" };
+
 export type PollResult =
   | { ok: false; reason: "invalid_token" | "session_gone" }
   | {
@@ -797,6 +843,16 @@ export type SubscribeResult =
       /** Put back the frame just taken from `frames`, when nothing of it was written. */
       requeue: (frame: string) => void;
     };
+
+/**
+ * A request id or client label, as the broker remembers it. Both come from the peer and
+ * may be as long as a frame or a URL; a long one is remembered by its hash.
+ */
+function short(value: string): string;
+function short(value: string | undefined): string | undefined;
+function short(value: string | undefined): string | undefined {
+  return value === undefined || value.length <= 64 ? value : `sha256:${sha256Hex(value)}`;
+}
 
 function sha256Hex(input: string): string {
   return createHash("sha256").update(input).digest("hex");

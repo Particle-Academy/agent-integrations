@@ -32,11 +32,13 @@ async function main() {
     process.stderr.write(`[relay] WARNING: ${warning}\n`);
   }
 
-  const { port, host, prefix, ttlMs, maxHeldFrames, cors } = config;
+  const { port, host, prefix, ttlMs, maxHeldFrames, maxQueuedBytesPerSession, maxQueuedBytes, cors } = config;
   const relay = createNodeRelay({
     pathPrefix: prefix,
     ttlMs,
     maxHeldFrames,
+    maxQueuedBytesPerSession,
+    maxQueuedBytes,
     corsAllowOrigin: cors.kind === "any" ? "*" : cors.origins.join(","),
   });
 
@@ -92,6 +94,14 @@ Options:
   --max-held-frames <n>
                       Frames held per session and direction while nobody reads
                       them (env: MAX_HELD_FRAMES). Default 64; 0 holds none.
+  --max-queued-bytes-per-session <n>
+                      Bytes of unread frames one session may keep (env:
+                      MAX_QUEUED_BYTES_PER_SESSION). Default 1_048_576. Beyond it
+                      the session's oldest frames are dropped.
+  --max-queued-bytes <n>
+                      The same for the whole relay (env: MAX_QUEUED_BYTES).
+                      Default 33_554_432. Beyond it a frame that has to wait is
+                      refused with 503 relay_busy.
   --cors <origins>    Allowed browser origins (env: CORS_ALLOW_ORIGIN). Default "*".
                       "*", or a comma-separated list such as
                       "https://example.com,https://www.example.com". May be

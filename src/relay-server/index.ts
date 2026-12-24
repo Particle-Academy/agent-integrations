@@ -25,5 +25,6 @@ export {
   type Subscriber,
   type SubscribeResult,
   type PollResult,
+  type AcceptResult,
 } from "./core";
 export { createNodeRelay, type NodeRelay, type NodeRelayOptions, type NodeHandler } from "./node";
