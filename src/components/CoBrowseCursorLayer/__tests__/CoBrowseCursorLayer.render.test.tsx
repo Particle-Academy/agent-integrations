@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "../../../test-dom";
 import { CoBrowseCursorLayer } from "../CoBrowseCursorLayer";
 import { emitActivity, resetActivityRegistry } from "../../../presence/registry";
 

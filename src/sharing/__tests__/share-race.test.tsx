@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, cleanup, render } from "@testing-library/react";
+import { act, cleanup, render } from "../../test-dom";
 import { SharedWhiteboard } from "../../components/SharedWhiteboard/SharedWhiteboard";
 import { useCoBrowseSession, type CoBrowseSession } from "../use-co-browse-session";
 
