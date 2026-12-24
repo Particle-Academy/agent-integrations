@@ -107,6 +107,7 @@ CLI flags and their env vars:
 | `--host <addr>` | `HOST` | `127.0.0.1` | Bind address. Loopback since 0.30.0: `register` is unauthenticated and a session token reaches every tool the page exposes, so the port should only be reachable through your proxy. `--host 0.0.0.0` exposes it and prints a warning. (The Dockerfile sets `HOST=0.0.0.0`, which is what a container needs; publish the port only to your proxy.) |
 | `--prefix <path>` | `PREFIX` | `""` | URL path prefix (e.g. `/mcp-relay`) when behind a reverse proxy. |
 | `--ttl-ms <n>` | `TTL_MS` | `14_400_000` (4h) | Session inactivity timeout. |
+| `--max-held-frames <n>` | `MAX_HELD_FRAMES` | `64` | Frames held per session and direction while nobody reads them; the oldest is dropped first, `0` holds none. A frame is at most 256 KB, so 64 is up to 16 MB for each side of a session, and `register` is open to anyone who can reach the port. |
 | `--cors <origins>` | `CORS_ALLOW_ORIGIN` | `*` | Browser origins allowed to read responses: `*`, or a comma-separated list (see below). May be repeated. |
 
 **Precedence: flag, then env var, then default — for every setting.** A flag is
@@ -453,6 +454,11 @@ on every later poll to keep reading the same queue. `wait` is the park window in
 ms, clamped to 0–25000, default 20000. Frames queue between polls, so none is
 lost in the gap; a poller that stops for 60 s (`pollIdleMs`) is dropped, and for
 an agent the page is sent `notifications/peer_left`.
+
+Frames sent while nobody listens, and frames a closed stream or a dropped poller never
+got, are held for the next subscriber (`maxHeldFrames`): see
+[relay-protocol.md](./relay-protocol.md). They are held in this process's memory, for as
+long as the session lives.
 
 A session that has ended answers `410` on every session route; a wrong or
 missing token answers `401` — see [When a session is gone](#when-a-session-is-gone).

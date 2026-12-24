@@ -60,6 +60,23 @@ export type Subscriber = {
   ended?: boolean;
 };
 
+/**
+ * A frame waiting to be read.
+ *
+ * `to` is the client a REPLY belongs to, when the broker knows it. It travels with
+ * the frame because the record of who asked is used up when the reply is routed.
+ */
+type QueuedFrame = { payload: string; to: string | null };
+
+/** A subscriber as the broker keeps it: {@link Subscriber}, with frames that know their owner. */
+type LiveSubscriber = Omit<Subscriber, "queue" | "resolveNext"> & {
+  queue: QueuedFrame[];
+  /** Wakes a stream parked on an empty queue. */
+  wake: (() => void) | null;
+};
+
+const DEFAULT_MAX_HELD_FRAMES = 64;
+
 export type RelayBrokerOptions = {
   /** Sessions auto-expire after this many ms of inactivity. Default 4h. */
   ttlMs?: number;
@@ -72,6 +89,13 @@ export type RelayBrokerOptions = {
    * the 25 s maximum park, so a healthy poller is never pruned between polls.
    */
   pollIdleMs?: number;
+  /**
+   * How many frames to hold per session and direction while nobody is there to
+   * read them, for the first subscriber that arrives. Beyond it the oldest is
+   * dropped. Default 64, the PHP relay's number; `0` holds none. A frame is at
+   * most 256 KB over HTTP, so this also bounds the memory a session can take.
+   */
+  maxHeldFrames?: number;
   /** Bring-your-own storage layer (redis, etc.). Defaults to in-memory. */
   store?: Store;
 };
@@ -104,9 +128,13 @@ const SUBSCRIBER_ID_PATTERN = /^[a-f0-9]{16}$/;
 export class RelayBroker {
   private readonly ttlMs: number;
   private readonly pollIdleMs: number;
+  private readonly maxHeldFrames: number;
   private readonly store: Store;
   /** Per-session, per-direction subscriber list. */
-  private subs: Map<string, Map<string, Map<string, Subscriber>>> = new Map();
+  private subs: Map<string, Map<Direction, Map<string, LiveSubscriber>>> = new Map();
+
+  /** Per-session, per-direction frames nobody was there to read. Oldest first. */
+  private held: Map<string, Map<Direction, QueuedFrame[]>> = new Map();
 
   /** Per-session map of JSON-RPC request id -> the client that asked. */
   private callers: Map<string, Map<string, string>> = new Map();
@@ -115,6 +143,8 @@ export class RelayBroker {
   constructor(opts: RelayBrokerOptions = {}) {
     this.ttlMs = opts.ttlMs ?? 4 * 60 * 60 * 1000; // 4h
     this.pollIdleMs = opts.pollIdleMs ?? 60_000;
+    const maxHeld = opts.maxHeldFrames ?? DEFAULT_MAX_HELD_FRAMES;
+    this.maxHeldFrames = Number.isNaN(maxHeld) ? DEFAULT_MAX_HELD_FRAMES : Math.max(0, Math.floor(maxHeld));
     this.store = opts.store ?? new MemoryStore();
     const tick = opts.reapIntervalMs ?? 60_000;
     if (tick > 0) {
@@ -130,6 +160,7 @@ export class RelayBroker {
     if (this.reaper) clearInterval(this.reaper);
     for (const id of [...this.subs.keys()]) this.endSubscribers(id);
     this.subs.clear();
+    this.held.clear();
     this.callers.clear();
   }
 
@@ -154,10 +185,7 @@ export class RelayBroker {
 
   unregister(id: string, token: string): boolean {
     if (!this.validate(id, token)) return false;
-    this.store.deleteSession(id);
-    this.endSubscribers(id);
-    this.subs.delete(id);
-    this.callers.delete(id);
+    this.dropSession(id);
     return true;
   }
 
@@ -213,6 +241,7 @@ export class RelayBroker {
     this.store.deleteSession(id);
     this.endSubscribers(id);
     this.subs.delete(id);
+    this.held.delete(id);
     this.callers.delete(id);
   }
 
@@ -269,35 +298,35 @@ export class RelayBroker {
     if (!auth.ok) return auth;
 
     const subscriberId = randomBytes(8).toString("hex");
-    const subscriber: Subscriber = {
+    const subscriber: LiveSubscriber = {
       id: subscriberId,
       direction,
       queue: [],
-      resolveNext: null,
+      wake: null,
       client: opts.client,
     };
-    this.getDirSubs(id, direction).set(subscriberId, subscriber);
+    this.addSubscriber(id, subscriber);
     if (direction === "outbound") this.announcePeer(id, "notifications/peer_joined", subscriberId);
 
     /** Async generator the HTTP handler drains. Yields raw frame payloads;
      *  the handler is responsible for SSE framing (`event: mcp
 data: …`). */
-    const frames = async function* (this: Subscriber): AsyncGenerator<string, void, void> {
+    let last: QueuedFrame | undefined;
+    const frames = async function* (this: LiveSubscriber): AsyncGenerator<string, void, void> {
       while (true) {
-        if (this.queue.length > 0) {
-          const next = this.queue.shift();
-          if (next !== undefined) yield next;
+        // Off the queue BEFORE it is handed over: from here on it may reach the
+        // client, so it must never be delivered again.
+        last = this.queue.shift();
+        if (last !== undefined) {
+          yield last.payload;
           continue;
         }
         // Checked before parking, not only on wake: a subscriber ended while
         // the generator was busy yielding has nobody left to wake it.
         if (this.ended) return;
-        const next = await new Promise<string | null>((resolve) => {
-          this.resolveNext = resolve;
+        await new Promise<void>((resolve) => {
+          this.wake = resolve;
         });
-        this.resolveNext = null;
-        if (next === null) return;
-        yield next;
       }
     }.bind(subscriber);
 
@@ -306,9 +335,15 @@ data: …`). */
       subscriberId,
       frames: frames(),
       unsubscribe: () => {
-        // Wake the generator and let it return cleanly.
-        this.endSubscriber(subscriber);
+        // Off the list first: the frames nobody read are handed back, and the
+        // generator then wakes to an empty queue and returns.
         this.removeSubscriber(id, subscriber);
+        this.endSubscriber(subscriber);
+      },
+      requeue: (frame: string) => {
+        if (last?.payload !== frame || subscriber.ended) return;
+        subscriber.queue.unshift(last);
+        last = undefined;
       },
     };
   }
@@ -346,7 +381,7 @@ data: …`). */
     const requested = opts.subscriber && SUBSCRIBER_ID_PATTERN.test(opts.subscriber) ? opts.subscriber : undefined;
     const existing = requested ? dir.get(requested) : undefined;
 
-    let subscriber: Subscriber;
+    let subscriber: LiveSubscriber;
     let created: boolean;
     if (existing?.poll) {
       subscriber = existing;
@@ -357,16 +392,17 @@ data: …`). */
         id: subscriberId,
         direction,
         queue: [],
-        resolveNext: null,
+        wake: null,
         client: opts.client,
         poll: { lastSeen: Date.now(), parked: 0, wakers: new Set() },
       };
-      dir.set(subscriberId, subscriber);
+      this.addSubscriber(id, subscriber);
       created = true;
       if (direction === "outbound") this.announcePeer(id, "notifications/peer_joined", subscriberId);
     }
 
     const state = subscriber.poll!;
+    let taken: QueuedFrame[] = [];
     state.lastSeen = Date.now();
 
     return {
@@ -393,21 +429,24 @@ data: …`). */
           // An aborted poll takes NOTHING: its response will never be read, and
           // a frame handed to it would be a frame nobody receives.
           if (signal?.aborted) return [];
-          return subscriber.queue.splice(0);
+          taken = subscriber.queue.splice(0);
+          return taken.map((frame) => frame.payload);
         } finally {
           state.parked--;
           state.lastSeen = Date.now();
         }
       },
       requeue: (frames: string[]) => {
-        if (frames.length > 0 && !subscriber.ended) subscriber.queue.unshift(...frames);
+        if (frames.length === 0 || subscriber.ended) return;
+        const back = frames.map((payload) => taken.find((frame) => frame.payload === payload) ?? { payload, to: null });
+        subscriber.queue.unshift(...back);
       },
     };
   }
 
   // ────────────────────────────────────────────────────────────── internals
 
-  private getDirSubs(sessionId: string, direction: Direction): Map<string, Subscriber> {
+  private getDirSubs(sessionId: string, direction: Direction): Map<string, LiveSubscriber> {
     let bySession = this.subs.get(sessionId);
     if (!bySession) {
       bySession = new Map();
@@ -419,6 +458,43 @@ data: …`). */
       bySession.set(direction, byDir);
     }
     return byDir;
+  }
+
+  /** Put a new subscriber on the list, with the frames held for it. */
+  private addSubscriber(sessionId: string, sub: LiveSubscriber): void {
+    this.getDirSubs(sessionId, sub.direction).set(sub.id, sub);
+
+    const held = this.held.get(sessionId)?.get(sub.direction);
+    if (!held) return;
+
+    // The rules of a live delivery. A reply whose asker is known waits for that
+    // client. One whose asker is not known goes out only while nobody on the
+    // session identifies itself; otherwise it belongs to nobody, and is dropped.
+    const scoped = this.anyIdentifiedSubscriber(sessionId);
+    const waiting: QueuedFrame[] = [];
+    for (const frame of held) {
+      if (frame.to !== null) {
+        (frame.to === sub.client ? sub.queue : waiting).push(frame);
+      } else if (!scoped || !this.isReply(frame.payload)) {
+        sub.queue.push(frame);
+      }
+    }
+    this.setHeld(sessionId, sub.direction, waiting);
+  }
+
+  private setHeld(sessionId: string, direction: Direction, frames: QueuedFrame[]): void {
+    const kept = this.maxHeldFrames === 0 ? [] : frames.slice(-this.maxHeldFrames);
+    let byDir = this.held.get(sessionId);
+    if (kept.length === 0) {
+      byDir?.delete(direction);
+      if (byDir?.size === 0) this.held.delete(sessionId);
+      return;
+    }
+    if (!byDir) {
+      byDir = new Map();
+      this.held.set(sessionId, byDir);
+    }
+    byDir.set(direction, kept);
   }
 
   /**
@@ -459,12 +535,11 @@ data: …`). */
    * uncorrelated reply "just in case" is precisely the leak being closed.
    */
   private callerFor(sessionId: string, payload: string): string | null {
-    const frame = this.parseFrame(payload);
-
     // Not a response: no id, or it carries a method (a request/notification).
-    if (!frame || frame.id === undefined || frame.id === null || typeof frame.method === "string") {
-      return null;
-    }
+    if (!this.isReply(payload)) return null;
+
+    const byId = this.callers.get(sessionId);
+    const key = String(this.parseFrame(payload)?.id);
 
     // LEGACY MODE is decided by whether any subscriber IDENTIFIED ITSELF, not
     // by whether a correlation happens to have been recorded yet.
@@ -476,12 +551,15 @@ data: …`). */
     //
     // If nobody labelled themselves, every client is legacy and broadcast is
     // the only thing that can work; narrowing would break them in silence.
+    //
+    // With nobody on the outbound side at all, the reply is about to be HELD. If
+    // the asker is on record it is held for them: they may be between two streams,
+    // and the first to arrive may be somebody else.
     if (!this.anyIdentifiedSubscriber(sessionId)) {
-      return null;
+      const nobodyThere = !this.subs.get(sessionId)?.get("outbound")?.size;
+      if (!nobodyThere || !byId?.has(key)) return null;
     }
 
-    const byId = this.callers.get(sessionId);
-    const key = String(frame.id);
     const client = byId?.get(key);
 
     // CONSUMED. Correlation is not a standing subscription: leaving it would
@@ -522,42 +600,58 @@ data: …`). */
     }
   }
 
+  /** A response: it carries an id and names no method. */
+  private isReply(payload: string): boolean {
+    const frame = this.parseFrame(payload);
+    return !!frame && frame.id !== undefined && frame.id !== null && typeof frame.method !== "string";
+  }
+
   /** Deliver to the subscribers of one client only. */
   private fanOutTo(sessionId: string, direction: Direction, payload: string, client: string) {
-    const dir = this.subs.get(sessionId)?.get(direction);
-    if (!dir) return;
-
-    for (const sub of dir.values()) {
-      if (sub.client !== client) continue;
-      this.deliver(sub, payload);
-    }
+    // The empty string is a reply nobody is on record as asking for. It has no
+    // reader to wait for.
+    if (client !== "") this.sendOrHold(sessionId, direction, { payload, to: client });
   }
 
   private fanOut(sessionId: string, direction: Direction, payload: string) {
-    const dir = this.subs.get(sessionId)?.get(direction);
-    if (!dir) return;
-    for (const sub of dir.values()) this.deliver(sub, payload);
+    this.sendOrHold(sessionId, direction, { payload, to: null });
+  }
+
+  /** The subscribers a frame is for. */
+  private readersOf(sessionId: string, direction: Direction, frame: QueuedFrame): LiveSubscriber[] {
+    const all = [...(this.subs.get(sessionId)?.get(direction)?.values() ?? [])];
+    return frame.to === null ? all : all.filter((sub) => sub.client === frame.to);
+  }
+
+  /**
+   * Hand a frame to everyone it is for, or hold it for the first of them to arrive.
+   *
+   * It used to be discarded when nobody was there, after its sender was told
+   * `{ok: true}`: an agent that posted `initialize` before the page's receive leg
+   * had connected waited for a reply that could never come.
+   */
+  private sendOrHold(sessionId: string, direction: Direction, frame: QueuedFrame) {
+    const readers = this.readersOf(sessionId, direction, frame);
+    for (const sub of readers) this.deliver(sub, frame);
+    if (readers.length === 0) {
+      this.setHeld(sessionId, direction, [...(this.held.get(sessionId)?.get(direction) ?? []), frame]);
+    }
   }
 
   /**
    * Hand one frame to one subscriber.
    *
-   * The resolver is CLEARED before it is called. It used to stay set until the
-   * generator resumed on a later microtask, so a second frame in the same tick
-   * called an already-settled resolver — a no-op — after shifting its frame out
-   * of the queue, and that frame was lost. Cleared first, the second frame just
-   * waits in the queue for the generator to come back for it.
+   * The frame stays in the queue until the stream takes it. Waking the stream only
+   * says there is something to take: a frame passed along with the wake-up belonged
+   * to nobody while the stream was still on its way back.
    */
-  private deliver(sub: Subscriber, payload: string) {
+  private deliver(sub: LiveSubscriber, frame: QueuedFrame) {
     if (sub.ended) return;
-    sub.queue.push(payload);
+    sub.queue.push(frame);
 
-    const resolve = sub.resolveNext;
-    if (resolve) {
-      sub.resolveNext = null;
-      resolve(sub.queue.shift() ?? null);
-      return;
-    }
+    const wakeStream = sub.wake;
+    sub.wake = null;
+    wakeStream?.();
 
     if (sub.poll) for (const wake of [...sub.poll.wakers]) wake();
   }
@@ -568,13 +662,13 @@ data: …`). */
   }
 
   /** End one subscriber: close its stream, or release its parked polls. Idempotent. */
-  private endSubscriber(sub: Subscriber) {
+  private endSubscriber(sub: LiveSubscriber) {
     if (sub.ended) return;
     sub.ended = true;
 
-    const resolve = sub.resolveNext;
-    sub.resolveNext = null;
-    resolve?.(null);
+    const wakeStream = sub.wake;
+    sub.wake = null;
+    wakeStream?.();
 
     if (sub.poll) for (const wake of [...sub.poll.wakers]) wake();
   }
@@ -593,13 +687,24 @@ data: …`). */
     for (const dir of dirs.values()) for (const sub of dir.values()) this.endSubscriber(sub);
   }
 
-  /** Remove a subscriber from its session, announcing an agent's departure once. */
-  private removeSubscriber(sessionId: string, sub: Subscriber) {
+  /**
+   * Remove a subscriber from its session, announcing an agent's departure once.
+   *
+   * The frames it never read go back to being held, unless somebody they are for is
+   * still there: that one has its own copy, and would get them twice.
+   */
+  private removeSubscriber(sessionId: string, sub: LiveSubscriber) {
     const dir = this.subs.get(sessionId)?.get(sub.direction);
     // Look it up rather than recreating the maps: a session that has already
     // been dropped must not grow an empty entry back, nor announce to nobody.
     if (!dir || dir.get(sub.id) !== sub) return;
     dir.delete(sub.id);
+
+    const unread = sub.queue.splice(0).filter((frame) => this.readersOf(sessionId, sub.direction, frame).length === 0);
+    if (unread.length > 0) {
+      // Anything already held came later.
+      this.setHeld(sessionId, sub.direction, [...unread, ...(this.held.get(sessionId)?.get(sub.direction) ?? [])]);
+    }
     if (sub.direction === "outbound") this.announcePeer(sessionId, "notifications/peer_left", sub.id);
   }
 
@@ -610,8 +715,8 @@ data: …`). */
         for (const sub of [...dir.values()]) {
           if (!sub.poll || sub.poll.parked > 0) continue;
           if (now - sub.poll.lastSeen <= this.pollIdleMs) continue;
-          this.endSubscriber(sub);
           this.removeSubscriber(sessionId, sub);
+          this.endSubscriber(sub);
         }
       }
     }
@@ -657,10 +762,7 @@ data: …`). */
     const now = Date.now();
     const cutoff = now - this.ttlMs;
     for (const id of this.store.expiredSessionIds(cutoff)) {
-      this.endSubscribers(id);
-      this.subs.delete(id);
-      this.callers.delete(id);
-      this.store.deleteSession(id);
+      this.dropSession(id);
     }
     this.prunePollers(now);
   }
@@ -690,7 +792,10 @@ export type SubscribeResult =
       ok: true;
       subscriberId: string;
       frames: AsyncGenerator<string, void, void>;
+      /** Leave. Frames never taken from `frames` are held again when nobody else has them. */
       unsubscribe: () => void;
+      /** Put back the frame just taken from `frames`, when nothing of it was written. */
+      requeue: (frame: string) => void;
     };
 
 function sha256Hex(input: string): string {

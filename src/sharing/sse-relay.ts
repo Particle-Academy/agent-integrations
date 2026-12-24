@@ -3,6 +3,7 @@ import type { Transport } from "../mcp/server";
 import type { MicroMcpServer } from "../mcp/server";
 import type { RelayChannelHandle } from "@particle-academy/fancy-cf-relay";
 import { constantTimeEqual } from "./token";
+import { FrameSender, RelaySendError, type RelaySendLimits } from "./frame-sender";
 import type { AgentActivityEvent } from "../presence/types";
 import { emitActivity } from "../presence/registry";
 
@@ -23,7 +24,7 @@ import { emitActivity } from "../presence/registry";
  * token in the query string. For lower-trust deployments, layer signing on
  * top by wrapping `send` / `deliverFromRemote`.
  */
-export type SseRelayOptions = {
+export type SseRelayOptions = RelaySendLimits & {
   /**
    * Which in-process activity events this relay forwards to ITS agent.
    *
@@ -52,6 +53,12 @@ export type SseRelayOptions = {
   token: string;
   /** Override fetch (testing / non-browser). Defaults to global fetch. */
   fetch?: typeof fetch;
+  /**
+   * A frame was given up: the relay refused it, or never answered. The error names
+   * the frame and the reason. The state also turns `error`, and back to `open` with
+   * the next frame the relay accepts.
+   */
+  onError?: (error: RelaySendError) => void;
 };
 
 export class SseRelayTransport implements Transport {
@@ -67,10 +74,33 @@ export class SseRelayTransport implements Transport {
   private expectedToken: string;
   private peers = new Set<string>();
   private peerListeners = new Set<(count: number) => void>();
+  private frameListeners = new Set<(message: JsonRpcMessage) => void>();
+  private sender: FrameSender;
+  /** The state is `error` because of a frame that was given up, not of the receive leg. */
+  private sendFailed = false;
 
   constructor(options: SseRelayOptions) {
     this.opts = options;
     this.expectedToken = options.token;
+    this.sender = new FrameSender({
+      post: async (body, signal) =>
+        (this.opts.fetch ?? fetch)(
+          `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/outbox?token=${encodeURIComponent(this.opts.token)}`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json", "accept": "application/json" },
+            body,
+            signal,
+          },
+        ),
+      onSent: () => {
+        if (this.sendFailed) this.setState("open");
+      },
+      onError: (error) => this.sendError(error),
+      sendRetry: options.sendRetry,
+      sendTimeoutMs: options.sendTimeoutMs,
+      maxQueuedFrames: options.maxQueuedFrames,
+    });
   }
 
   bindServer(server: MicroMcpServer): void {
@@ -121,9 +151,10 @@ export class SseRelayTransport implements Transport {
   /** Mark the channel live + flush any queued outbound frames. */
   private markOpen(): void {
     this.connected = true;
-    this.setState("open");
+    // Before the listeners hear of it: one that sends must not overtake these.
     const queued = this.sendQueue.splice(0);
     for (const msg of queued) this.postOut(msg);
+    this.setState("open");
   }
 
   send(message: JsonRpcMessage): void {
@@ -173,6 +204,18 @@ export class SseRelayTransport implements Transport {
     return () => this.peerListeners.delete(listener);
   }
 
+  /**
+   * Every frame this side receives, as it arrives, for a log or a monitor.
+   *
+   * Use this rather than a second `/events` stream on the same session. The relay
+   * gives the frames it held while nobody listened to the FIRST subscriber only, and
+   * a stream that just watches would take them from the server that has to run them.
+   */
+  onFrame(listener: (message: JsonRpcMessage) => void): () => void {
+    this.frameListeners.add(listener);
+    return () => this.frameListeners.delete(listener);
+  }
+
   private notifyPeers(): void {
     for (const l of this.peerListeners) l(this.peers.size);
   }
@@ -189,18 +232,24 @@ export class SseRelayTransport implements Transport {
     await this.server.receive(this, message);
   }
 
-  private async postOut(message: JsonRpcMessage): Promise<void> {
-    const url = `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/outbox?token=${encodeURIComponent(this.opts.token)}`;
-    const f = this.opts.fetch ?? fetch;
+  private postOut(message: JsonRpcMessage): void {
+    let frame: string;
     try {
-      await f(url, {
-        method: "POST",
-        headers: { "content-type": "application/json", "accept": "application/json" },
-        body: JSON.stringify(message),
-      });
-    } catch {
-      // Drop — relay errors are surfaced via state change separately.
+      frame = JSON.stringify(message);
+    } catch (cause) {
+      this.sendError(new RelaySendError("invalid_frame", "relay send refused: the frame cannot be written as JSON", { frame: "", attempts: 0, cause }));
+      return;
     }
+    this.sender.send(frame);
+  }
+
+  private sendError(error: RelaySendError): void {
+    // Only from `open`: an `error` the receive leg caused is not ours to clear later.
+    if (this.state === "open") {
+      this.setState("error");
+      this.sendFailed = true;
+    }
+    this.opts.onError?.(error);
   }
 
   private async handleInbound(raw: string): Promise<void> {
@@ -210,6 +259,14 @@ export class SseRelayTransport implements Transport {
       message = JSON.parse(raw);
     } catch {
       return;
+    }
+    for (const listener of this.frameListeners) {
+      try {
+        listener(message);
+      } catch (thrown) {
+        // A log that breaks must not cost the agent its tool call.
+        console.error("[relay] an onFrame listener threw", thrown);
+      }
     }
     if ("method" in message && message.method === "notifications/peer_joined") {
       const subscriberId = String((message.params as { subscriberId?: unknown } | undefined)?.subscriberId ?? "peer");
@@ -248,6 +305,7 @@ export class SseRelayTransport implements Transport {
 
   private setState(state: RelayState): void {
     this.state = state;
+    this.sendFailed = false;
     for (const l of this.listeners) l(state);
   }
 }

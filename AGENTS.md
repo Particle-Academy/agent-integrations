@@ -90,6 +90,12 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
   ceremony, no approving, no sending, no signing). That is by design.
 - **Behind Cloudflare**, install `@particle-academy/fancy-cf-relay` so the
   browser long-polls instead of holding SSE.
+- **A frame to the relay can fail.** Pass `onError` to `attachSseRelay` (`onRelayError`
+  to `useCoBrowseSession`). Only a `503 relay_busy` is resent (`sendRetry`); anything
+  else may already have been accepted, so do not resend it yourself.
+- **One inbound subscriber per page.** The relay gives the frames it held to the first
+  subscriber only. To log frames, use `transport.onFrame(listener)`, not a second
+  `/events` stream.
 - Full host obligations: the README's "Security / host obligations" section.
 
 ## When you build with this kit

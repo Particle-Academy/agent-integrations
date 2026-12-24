@@ -32,10 +32,11 @@ async function main() {
     process.stderr.write(`[relay] WARNING: ${warning}\n`);
   }
 
-  const { port, host, prefix, ttlMs, cors } = config;
+  const { port, host, prefix, ttlMs, maxHeldFrames, cors } = config;
   const relay = createNodeRelay({
     pathPrefix: prefix,
     ttlMs,
+    maxHeldFrames,
     corsAllowOrigin: cors.kind === "any" ? "*" : cors.origins.join(","),
   });
 
@@ -88,6 +89,9 @@ Options:
                       Pass 0.0.0.0 to expose on all interfaces (prints a warning).
   --prefix <path>     URL path prefix (env: PREFIX). Default "".
   --ttl-ms <n>        Session TTL ms (env: TTL_MS). Default 14_400_000.
+  --max-held-frames <n>
+                      Frames held per session and direction while nobody reads
+                      them (env: MAX_HELD_FRAMES). Default 64; 0 holds none.
   --cors <origins>    Allowed browser origins (env: CORS_ALLOW_ORIGIN). Default "*".
                       "*", or a comma-separated list such as
                       "https://example.com,https://www.example.com". May be

@@ -23,15 +23,17 @@ export type RelayCliConfig = {
   host: string;
   prefix: string;
   ttlMs: number;
+  /** Frames held per session and direction while nobody reads them. */
+  maxHeldFrames: number;
   cors: CorsPolicy;
-  sources: { port: SettingSource; host: SettingSource; prefix: SettingSource; ttlMs: SettingSource; cors: SettingSource };
+  sources: { port: SettingSource; host: SettingSource; prefix: SettingSource; ttlMs: SettingSource; maxHeldFrames: SettingSource; cors: SettingSource };
   warnings: string[];
   help: boolean;
 };
 
 export type ParseResult = { ok: true; config: RelayCliConfig } | { ok: false; error: string };
 
-type Key = "port" | "host" | "prefix" | "ttlMs" | "cors";
+type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "cors";
 
 const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
   port: { flag: "--port", env: "PORT", fallback: "8787" },
@@ -41,6 +43,7 @@ const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
   host: { flag: "--host", env: "HOST", fallback: "127.0.0.1" },
   prefix: { flag: "--prefix", env: "PREFIX", fallback: "" },
   ttlMs: { flag: "--ttl-ms", env: "TTL_MS", fallback: String(4 * 60 * 60 * 1000) },
+  maxHeldFrames: { flag: "--max-held-frames", env: "MAX_HELD_FRAMES", fallback: "64" },
   cors: { flag: "--cors", env: "CORS_ALLOW_ORIGIN", fallback: "*" },
 };
 
@@ -103,6 +106,11 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
     return { ok: false, error: `invalid ${named("ttlMs")}: ${raw.ttlMs}` };
   }
 
+  const maxHeldFrames = Number(raw.maxHeldFrames);
+  if (!Number.isInteger(maxHeldFrames) || maxHeldFrames < 0) {
+    return { ok: false, error: `invalid ${named("maxHeldFrames")}: ${raw.maxHeldFrames}` };
+  }
+
   let cors: CorsPolicy;
   try {
     cors = parseCorsOrigins(raw.cors);
@@ -131,6 +139,7 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
       host: raw.host,
       prefix: raw.prefix,
       ttlMs,
+      maxHeldFrames,
       cors,
       sources: sources as RelayCliConfig["sources"],
       warnings,

@@ -400,9 +400,13 @@ export {
   readSessionFromUrl,
   SseRelayTransport,
   attachSseRelay,
+  RelaySendError,
   type SessionDescriptor,
   type SseRelayOptions,
   type RelayState,
+  type RelaySendErrorCode,
+  type RelaySendLimits,
+  type RelaySendRetryOptions,
 } from "./sharing";
 
 // Connector builder — per-client MCP "install" affordances for a remote server.

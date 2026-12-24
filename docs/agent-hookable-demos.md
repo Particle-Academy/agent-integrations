@@ -143,6 +143,13 @@ conventions; the logic is the same shape everywhere.
 
 #### Laravel reference implementation
 
+> **This listing loses frames; the bundled Node relay does not.** It drops a frame sent
+> while nobody listens, drops what a closed stream had not read, and changes its lists in
+> the cache without a lock, so two requests at once can undo each other. For more than a
+> demo, hold those frames, take an atomic lock per session and direction around every
+> read-then-write, and answer `503 {"error":"relay_busy"}` with `Retry-After` when the
+> lock is not free in time. The rules are in [relay-protocol.md](./relay-protocol.md).
+
 **1. Controller** — drop into `app/Http/Controllers/McpRelayController.php`:
 
 ```php

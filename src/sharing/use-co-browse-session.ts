@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { MicroMcpServer } from "../mcp/server";
 import { attachInProcess } from "../mcp/transports";
 import { attachSseRelay, type RelayState, type SseRelayTransport } from "./sse-relay";
+import type { RelaySendError } from "./frame-sender";
 import { createSessionDescriptor, type SessionDescriptor } from "./token";
 import { emitActivity } from "../presence/registry";
 import type { AgentActivityEvent } from "../presence/types";
@@ -37,6 +38,8 @@ export type UseCoBrowseSessionOptions = {
   activityFilter?: (event: AgentActivityEvent) => boolean;
   /** Relay base path. Default "/agent-relay" (the generic frame broker). */
   relayBaseUrl?: string;
+  /** A frame meant for the agent was given up. See `SseRelayOptions.onError`. */
+  onRelayError?: (error: RelaySendError) => void;
   /** MCP server info advertised to the agent. */
   info?: { name: string; version: string; instructions?: string };
   /**
@@ -177,6 +180,7 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
       token: descriptor.token,
       agent: options.agent,
       activityFilter: options.activityFilter,
+      onError: options.onRelayError,
     });
     relay.onStateChange(setRelayState);
     relay.onPeersChange(setAgentCount);

@@ -280,13 +280,22 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
       sub.unsubscribe();
     };
-    req.on("close", cleanup);
+    // `res` rather than `req`: a request's 'close' can fire as soon as it has been read.
+    res.on("close", cleanup);
     req.on("error", cleanup);
 
     try {
       for await (const frame of sub.frames) {
-        res.write(`event: mcp\ndata: ${frame}\n\n`);
+        if (res.destroyed) {
+          // The client left and its 'close' event is still to come. Nothing was written.
+          sub.requeue(frame);
+          break;
+        }
+        const room = res.write(`event: mcp\ndata: ${frame}\n\n`);
         flush(res);
+        // While a client is not reading, the rest stays in the broker's queue, which
+        // can be handed on. In the socket's buffer it would be lost with the socket.
+        if (!room) await drained(res);
       }
     } catch {
       /* stream ended */
@@ -374,6 +383,20 @@ function extractSession(req: IncomingMessage, prefix: string): string | null {
   const rest = prefix ? path.slice(prefix.length) : path;
   const m = /^\/([A-Za-z0-9_-]{4,64})\//.exec(rest);
   return m ? m[1] : null;
+}
+
+/** Resolves when `res` takes more, or never will. */
+function drained(res: ServerResponse): Promise<void> {
+  if (res.destroyed) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      res.off("drain", done);
+      res.off("close", done);
+      resolve();
+    };
+    res.on("drain", done);
+    res.on("close", done);
+  });
 }
 
 function flush(res: ServerResponse) {

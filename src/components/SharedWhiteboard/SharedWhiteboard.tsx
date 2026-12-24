@@ -170,7 +170,7 @@ export function SharedWhiteboard({
   const [session, setSession] = useState<SessionDescriptor | null>(null);
   const [relayState, setRelayState] = useState<RelayState>("idle");
   const sseRef = useRef<SseRelayTransport | null>(null);
-  const logEsRef = useRef<EventSource | null>(null);
+  const stopLogRef = useRef<(() => void) | null>(null);
 
   const startShare = async () => {
     if (session || !serverRef.current || !shareBaseUrl) return;
@@ -197,15 +197,16 @@ export function SharedWhiteboard({
       baseUrl: shareBaseUrl,
       sessionId: desc.id,
       token: desc.token,
+      onError: (error) => log({ kind: "error", source: "share", text: error.message }),
     });
     sseRef.current = relay;
     relay.onStateChange(setRelayState);
 
-    // Activity log mirror — does NOT call deliverFromRemote (relay does it).
-    const es = new EventSource(`${shareBaseUrl}/${desc.id}/events?token=${desc.token}&direction=inbound`);
-    es.addEventListener("mcp", (ev: MessageEvent) => {
+    // Activity log. Read off the relay's own stream: a second subscriber would take
+    // the frames the broker held for the first one, and it runs no tools.
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    stopLogRef.current = relay.onFrame((frame: any) => {
       try {
-        const frame = JSON.parse(ev.data);
         if (frame.method === "notifications/peer_joined") {
           // External agent just opened an outbound subscription. Surface it
           // so the human can see "an agent is connecting" before any tools
@@ -234,7 +235,6 @@ export function SharedWhiteboard({
         /* noop */
       }
     });
-    logEsRef.current = es;
 
     setSession(desc);
     log({ kind: "info", source: "share", text: `Sharing started · session ${desc.id}` });
@@ -244,8 +244,8 @@ export function SharedWhiteboard({
     if (!session) return;
     const desc = session;
     setSession(null);
-    logEsRef.current?.close();
-    logEsRef.current = null;
+    stopLogRef.current?.();
+    stopLogRef.current = null;
     if (sseRef.current && serverRef.current) serverRef.current.detach(sseRef.current);
     sseRef.current = null;
     setRelayState("closed");

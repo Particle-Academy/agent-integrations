@@ -14,3 +14,10 @@ export {
   type SseRelayOptions,
   type RelayState,
 } from "./sse-relay";
+
+export {
+  RelaySendError,
+  type RelaySendErrorCode,
+  type RelaySendLimits,
+  type RelaySendRetryOptions,
+} from "./frame-sender";

@@ -116,6 +116,13 @@ describe("the same precedence for every other setting", () => {
     expect(config.warnings.join("\n")).toMatch(/HOST=0\.0\.0\.0.*ignored.*--host/);
   });
 
+  it("max held frames: 64, or the flag, or the env var; 0 holds none", () => {
+    expect(ok([]).maxHeldFrames).toBe(64);
+    expect(ok([], { MAX_HELD_FRAMES: "10" }).maxHeldFrames).toBe(10);
+    expect(ok(["--max-held-frames", "0"], { MAX_HELD_FRAMES: "10" }).maxHeldFrames).toBe(0);
+    for (const bad of ["-1", "1.5", "many"]) expect(parseRelayArgs(["--max-held-frames", bad], {}).ok).toBe(false);
+  });
+
   it("rejects an invalid port", () => {
     expect(parseRelayArgs(["--port", "nope"], {}).ok).toBe(false);
     expect(parseRelayArgs([], { PORT: "-1" }).ok).toBe(false);

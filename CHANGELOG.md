@@ -11,6 +11,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`onError` on `SseRelayTransport` / `attachSseRelay`** (`onRelayError` on
+  `useCoBrowseSession`): called with a `RelaySendError` for every frame that was given
+  up, saying which one and why. Pass it if a lost reply matters to your app.
+- `sendRetry` (`attempts` 5, `baseDelayMs` 500, `maxDelayMs` 10000), `sendTimeoutMs`
+  (30000) and `maxQueuedFrames` (1000) on the same options.
+- `SseRelayTransport.onFrame(listener)`: every frame the page receives. If you open a
+  second `/events` stream on a session just to log it, use this instead: see the
+  relay server entry below.
+- Relay server: `maxHeldFrames` (default 64, `0` holds none), as `--max-held-frames` /
+  `MAX_HELD_FRAMES` on the command line, and `requeue(frame)` on what `subscribe()`
+  returns, for an adapter that took a frame and could not write it.
+
+### Changed
+
+- The browser sends its frames to the relay one at a time, in order. They used to go
+  out all at once and could arrive in any order. A frame that waits when the page is
+  closed is lost. Nothing to do.
+- A frame the relay does not accept turns the relay state to `error`, and back to `open`
+  with the next frame it accepts. It used to be ignored.
+
+### Fixed
+
+- **A frame the relay refused was lost without a word.** The answer to the POST was never
+  looked at. `503 {"error":"relay_busy"}`, which says the frame was not accepted, is now
+  sent again, no sooner than `Retry-After`. Nothing else is ever resent: after a network
+  error, a timeout or another status the relay may have the frame, and a tool call must
+  not run twice. Upgrade; nothing else to do.
+- **Relay server: a frame sent while nobody listened was dropped, and its sender told
+  `ok`.** It is now held for the first subscriber that arrives on that side. A reply
+  is held for the client that asked and given to no other. Upgrade the relay. If you run
+  it in public, `maxHeldFrames` times 256 KB is what each side of a session can make it hold.
+- **Relay server: a stream that closed took its unread frames with it.** They are held
+  again when nobody else has them. A frame that may have been written is never sent again.
+- `SharedWhiteboard` subscribed to its session twice, and the stream that only fills the
+  activity log could take a frame from the one that runs it. It subscribes once now.
+
 ## [0.70.1] - 2026-12-22
 
 ### Fixed
