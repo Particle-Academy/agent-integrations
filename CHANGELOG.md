@@ -28,6 +28,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `StdioTransport` run no tool and send nothing, whatever still arrives: late frames,
   answers of calls that were running, frames waiting to be sent or retried. They also
   leave the server. A POST that was already on its way is not taken back.
+- **If you call fancy-cf-relay's `createRelayChannel()` yourself** and pass its channel to
+  `RelayTransport` or `attachRelay()`, this version is not enough: upgrade
+  `@particle-academy/fancy-cf-relay` to 0.3.1 or later as well. Its channel had the same
+  defect. `attachSseRelay()`, `useCoBrowseSession` and `SharedWhiteboard` do not need it.
 
 ### Changed
 
