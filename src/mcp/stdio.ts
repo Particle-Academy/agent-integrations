@@ -125,6 +125,7 @@ export class StdioTransport implements Transport {
     // Removing the data listener does not stop a flowing stream by itself, and
     // a flowing stdin keeps the process alive.
     this.input.pause?.();
+    this.server?.detach(this);
     this.onClose?.();
   }
 
@@ -150,10 +151,7 @@ export class StdioTransport implements Transport {
 
     // Deliver what is owed before closing, or a request followed immediately by
     // end-of-input never gets its reply.
-    void Promise.allSettled([...this.inFlight]).then(() => {
-      this.server?.detach(this);
-      this.close();
-    });
+    void Promise.allSettled([...this.inFlight]).then(() => this.close());
   };
 
   private readonly onStreamError = (error: Error): void => {
@@ -161,6 +159,8 @@ export class StdioTransport implements Transport {
   };
 
   private serve(raw: string): void {
+    // A line earlier in the same chunk may have closed us.
+    if (this.closed) return;
     const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
     if (line.trim() === "") return;
 

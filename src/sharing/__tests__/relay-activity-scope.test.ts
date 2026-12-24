@@ -43,7 +43,7 @@ function attach(options: Record<string, unknown> = {}) {
   const sent: Frame[] = [];
   // Only what `attachSseRelay` touches: it attaches the transport and hands
   // frames back through it.
-  const server = { attach: vi.fn(() => () => {}), handle: vi.fn() } as never;
+  const server = { attach: vi.fn(() => () => {}), detach: vi.fn(), handle: vi.fn() } as never;
 
   const relay = attachSseRelay(server, {
     baseUrl: "/agent-relay",

@@ -91,6 +91,8 @@ const timerMs = (ms: number): number => Math.min(ms, MAX_TIMER_MS);
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, timerMs(ms)));
 
 const TIMED_OUT = Symbol("timed out");
+/** The sender was closed before the frame was accepted. Nobody is waiting to hear of it. */
+const CLOSED = Symbol("closed");
 
 /** `Retry-After` in ms: seconds or an HTTP date. 0 when absent or unreadable. */
 function retryAfterMs(response: Response): number {
@@ -115,6 +117,7 @@ async function isRelayBusy(response: Response): Promise<boolean> {
 export class FrameSender {
   private readonly queue: string[] = [];
   private sending = false;
+  private closed = false;
   private readonly attempts: number;
   private readonly baseDelayMs: number;
   private readonly maxDelayMs: number;
@@ -131,6 +134,7 @@ export class FrameSender {
 
   /** Send a frame after every frame handed over before it. Never throws. */
   send(frame: string): void {
+    if (this.closed) return;
     if (this.sending && this.queue.length >= this.maxQueued) {
       this.fail(new RelaySendError("queue_full", `relay send refused: ${this.queue.length} frames are already waiting`, { frame, attempts: 0 }));
       return;
@@ -139,10 +143,20 @@ export class FrameSender {
     if (!this.sending) void this.drain();
   }
 
+  /**
+   * Send nothing more: not what waits, and no retry. A POST already under way cannot be
+   * taken back; if it fails, that is still reported.
+   */
+  close(): void {
+    this.closed = true;
+    this.queue.length = 0;
+  }
+
   private async drain(): Promise<void> {
     this.sending = true;
     for (let frame = this.queue.shift(); frame !== undefined; frame = this.queue.shift()) {
       const error = await this.deliver(frame);
+      if (error === CLOSED) break;
       if (error) this.fail(error);
       else this.sent();
     }
@@ -150,7 +164,7 @@ export class FrameSender {
   }
 
   /** Send one frame until it is accepted or given up. */
-  private async deliver(frame: string): Promise<RelaySendError | null> {
+  private async deliver(frame: string): Promise<RelaySendError | typeof CLOSED | null> {
     for (let attempt = 1; ; attempt++) {
       let answer: { ok: boolean; status: number; busy: boolean; retryAfter: number } | typeof TIMED_OUT;
       try {
@@ -171,7 +185,8 @@ export class FrameSender {
       if (attempt >= this.attempts || retryAfter > this.maxDelayMs) {
         return new RelaySendError("relay_busy", `relay send ${status}: still busy after ${attempt} attempt(s)`, { frame, attempts: attempt, status });
       }
-      await sleep(Math.max(backoff, retryAfter));
+      if (!this.closed) await sleep(Math.max(backoff, retryAfter));
+      if (this.closed) return CLOSED;
     }
   }
 

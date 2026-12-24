@@ -114,6 +114,9 @@ export function SharedWhiteboard({
   const serverRef = useRef<MicroMcpServer | null>(null);
   const inProcRef = useRef<InProcessTransport | null>(null);
   const bridgeRef = useRef<Bridge | null>(null);
+  const sseRef = useRef<SseRelayTransport | null>(null);
+  /** A share that is waiting for the relay to answer. Unmounting withdraws it. */
+  const startingRef = useRef<{ wanted: boolean } | null>(null);
 
   useEffect(() => {
     const server = new MicroMcpServer({
@@ -148,6 +151,10 @@ export function SharedWhiteboard({
     });
     return () => {
       off();
+      if (startingRef.current) startingRef.current.wanted = false;
+      startingRef.current = null;
+      sseRef.current?.close();
+      sseRef.current = null;
       bridgeRef.current?.dispose();
       bridgeRef.current = null;
       if (inProcRef.current) server.detach(inProcRef.current);
@@ -169,12 +176,13 @@ export function SharedWhiteboard({
   // Sharing
   const [session, setSession] = useState<SessionDescriptor | null>(null);
   const [relayState, setRelayState] = useState<RelayState>("idle");
-  const sseRef = useRef<SseRelayTransport | null>(null);
   const stopLogRef = useRef<(() => void) | null>(null);
 
   const startShare = async () => {
-    if (session || !serverRef.current || !shareBaseUrl) return;
+    if (session || sseRef.current || startingRef.current || !serverRef.current || !shareBaseUrl) return;
     const desc = createSessionDescriptor();
+    const attempt = { wanted: true };
+    startingRef.current = attempt;
 
     try {
       if (onRegisterSession) {
@@ -189,9 +197,12 @@ export function SharedWhiteboard({
         if (!reg.ok) throw new Error(`registration failed (HTTP ${reg.status})`);
       }
     } catch (e) {
-      log({ kind: "error", source: "share", text: e instanceof Error ? e.message : String(e) });
+      if (startingRef.current === attempt) startingRef.current = null;
+      if (attempt.wanted) log({ kind: "error", source: "share", text: e instanceof Error ? e.message : String(e) });
       return;
     }
+    if (!attempt.wanted) return void unregister(desc);
+    startingRef.current = null;
 
     const relay = attachSseRelay(serverRef.current, {
       baseUrl: shareBaseUrl,
@@ -240,22 +251,25 @@ export function SharedWhiteboard({
     log({ kind: "info", source: "share", text: `Sharing started · session ${desc.id}` });
   };
 
+  const unregister = async (desc: SessionDescriptor) => {
+    if (!shareBaseUrl) return;
+    const csrf = (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement | null)?.content ?? "";
+    await fetch(`${shareBaseUrl}/${desc.id}/unregister?token=${encodeURIComponent(desc.token)}`, {
+      method: "POST",
+      headers: { "x-csrf-token": csrf, accept: "application/json" },
+    }).catch(() => {});
+  };
+
   const stopShare = async () => {
     if (!session) return;
     const desc = session;
     setSession(null);
     stopLogRef.current?.();
     stopLogRef.current = null;
-    if (sseRef.current && serverRef.current) serverRef.current.detach(sseRef.current);
+    sseRef.current?.close();
     sseRef.current = null;
     setRelayState("closed");
-    if (shareBaseUrl) {
-      const csrf = (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement | null)?.content ?? "";
-      await fetch(`${shareBaseUrl}/${desc.id}/unregister?token=${encodeURIComponent(desc.token)}`, {
-        method: "POST",
-        headers: { "x-csrf-token": csrf, accept: "application/json" },
-      }).catch(() => {});
-    }
+    await unregister(desc);
     log({ kind: "info", source: "share", text: "Sharing stopped." });
   };
 

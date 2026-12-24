@@ -16,9 +16,14 @@ import type { MicroMcpServer, Transport } from "../server";
 export class InProcessTransport implements Transport {
   private server?: MicroMcpServer;
   private listeners = new Set<(msg: JsonRpcMessage) => void>();
+  private closed = false;
 
-  /** Bind to a server. Called from the client's setup, not directly. */
+  /**
+   * Bind to a server. Called from the client's setup, not directly. Binding again after
+   * `close()` puts the transport back in use.
+   */
   bindServer(server: MicroMcpServer): void {
+    this.closed = false;
     this.server = server;
   }
 
@@ -27,8 +32,9 @@ export class InProcessTransport implements Transport {
     for (const l of this.listeners) l(message);
   }
 
-  /** Client → server. Awaitable so callers can flush. */
+  /** Client → server. Awaitable so callers can flush. Does nothing after `close()`. */
   async deliver(message: JsonRpcMessage): Promise<void> {
+    if (this.closed) return;
     if (!this.server) throw new Error("InProcessTransport has no bound server");
     await this.server.receive(this, message);
   }
@@ -40,6 +46,9 @@ export class InProcessTransport implements Transport {
   }
 
   close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.server?.detach(this);
     this.listeners.clear();
   }
 }
