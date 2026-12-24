@@ -457,8 +457,9 @@ ms, clamped to 0–25000, default 20000. Frames queue between polls, so none is
 lost in the gap; a poller that stops for 60 s (`pollIdleMs`) is dropped, and for
 an agent the page is sent `notifications/peer_left`.
 
-Frames sent while nobody listens, and frames a closed stream or a dropped poller never
-got, are held for the next subscriber (`maxHeldFrames`): see
+Frames sent while nobody listens are held for the next subscriber (`maxHeldFrames`). Frames
+a closed stream or a dropped poller never got go to a client that connected since, or are
+held too: see
 [relay-protocol.md](./relay-protocol.md). They are held in this process's memory, for as
 long as the session lives.
 

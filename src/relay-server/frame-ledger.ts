@@ -19,6 +19,11 @@ export type QueuedFrame = {
   readonly bytes: number;
   /** How many lists it is in. Copies share the payload, so it is counted once. */
   copies: number;
+  /**
+   * How many subscribers took it off their queue to write it. Not lowered when one of
+   * them leaves: it may have reached that client, so it is not for anyone else.
+   */
+  taken: number;
 };
 
 /** What being in a list costs besides the payload, so that tiny frames are not free. */
@@ -37,6 +42,13 @@ export class FrameList {
 
   get length(): number {
     return this.frames.length;
+  }
+
+  /** The next frame, on its way to a client. */
+  take(): QueuedFrame | undefined {
+    const frame = this.shift();
+    if (frame) frame.taken++;
+    return frame;
   }
 
   get oldest(): QueuedFrame | undefined {
@@ -87,7 +99,8 @@ export class FrameList {
 export class FrameLedger {
   /** Everything waiting, over all sessions. */
   bytes = 0;
-  private seq = 0;
+  /** The `seq` of the newest frame. */
+  seq = 0;
   private readonly sessions = new Map<string, SessionFrames>();
 
   constructor(
@@ -96,7 +109,7 @@ export class FrameLedger {
   ) {}
 
   frame(payload: string, to: string | null): QueuedFrame {
-    return { payload, to, seq: ++this.seq, bytes: Buffer.byteLength(payload, "utf8"), copies: 0 };
+    return { payload, to, seq: ++this.seq, bytes: Buffer.byteLength(payload, "utf8"), copies: 0, taken: 0 };
   }
 
   list(sessionId: string): FrameList {

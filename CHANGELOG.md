@@ -11,6 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.71.1] - 2026-12-24
+
+### Fixed
+
+- Relay server: a client that reconnected before the relay noticed its first stream or
+  poller was gone could lose the reply waiting there. The unread frame was dropped because
+  somebody was connected, even when that one had never been sent it. It now goes to the
+  first eligible subscriber that joined after it was sent, once; it is still dropped when
+  another subscriber was sent it, and still held when nobody may read it. Nothing to do.
+- Relay server: `requeue()` no longer looks frames up by their text, so two identical
+  frames are not confused, and a frame put back after its stream has left is handed on
+  instead of lost. If you wrote your own adapter: `requeue` on a poll puts back as many
+  frames as you pass, counted from the end of what `wait` returned.
+
 ## [0.71.0] - 2026-12-24
 
 ### Added

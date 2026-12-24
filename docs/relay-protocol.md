@@ -84,8 +84,10 @@ when its session ends is closed by the relay.
 that side and for it only. A relay holds a bounded number and drops the oldest first (the
 Node relay: 64 per session and direction, and 1 MiB per session together with what its
 subscribers have not read yet). A reply whose asker is known is held for that client.
-When a stream closes, the frames it was never sent are held again, unless another
-subscriber has them. A frame that may have reached a client is never sent again.
+When a stream closes or a poller is dropped, a frame it never read is dropped if any other
+subscriber was sent it, also one that has left since. Otherwise it goes to one subscriber
+that may read it, the first to have joined after it was sent, or is held when there is none.
+A frame that may have reached a client is never sent again.
 
 **A relay that could not accept a frame answers `503` with `{"error":"relay_busy"}`**, and
 `Retry-After` in seconds. That frame is not queued, so sending it again is safe. It is the

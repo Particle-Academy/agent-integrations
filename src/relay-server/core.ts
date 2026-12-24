@@ -66,6 +66,8 @@ type LiveSubscriber = Omit<Subscriber, "queue" | "resolveNext"> & {
   queue: FrameList;
   /** Wakes a stream parked on an empty queue. */
   wake: (() => void) | null;
+  /** The newest frame there was when it joined. It was never sent that one, nor any before it. */
+  joinedAt: number;
 };
 
 const DEFAULT_MAX_HELD_FRAMES = 64;
@@ -340,9 +342,11 @@ export class RelayBroker {
       direction,
       queue: this.ledger.list(id),
       wake: null,
+      joinedAt: this.ledger.seq,
       client: short(opts.client),
     };
     this.addSubscriber(id, subscriber);
+    const session = this.subs.get(id);
     if (direction === "outbound") this.announcePeer(id, "notifications/peer_joined", subscriberId);
 
     /** Async generator the HTTP handler drains. Yields raw frame payloads;
@@ -353,7 +357,7 @@ data: …`). */
       while (true) {
         // Off the queue BEFORE it is handed over: from here on it may reach the
         // client, so it must never be delivered again.
-        last = this.queue.shift();
+        last = this.queue.take();
         if (last !== undefined) {
           yield last.payload;
           continue;
@@ -377,10 +381,10 @@ data: …`). */
         this.removeSubscriber(id, subscriber);
         this.endSubscriber(subscriber);
       },
-      requeue: (frame: string) => {
-        if (last?.payload !== frame || subscriber.ended) return;
-        subscriber.queue.insert([last]);
+      requeue: () => {
+        const unwritten = last;
         last = undefined;
+        if (unwritten && this.subs.get(id) === session) this.putBack(id, subscriber, [unwritten]);
       },
     };
   }
@@ -430,6 +434,7 @@ data: …`). */
         direction,
         queue: this.ledger.list(id),
         wake: null,
+        joinedAt: this.ledger.seq,
         client: short(opts.client),
         poll: { lastSeen: Date.now(), parked: 0, wakers: new Set() },
       };
@@ -438,6 +443,7 @@ data: …`). */
       if (direction === "outbound") this.announcePeer(id, "notifications/peer_joined", subscriberId);
     }
 
+    const session = this.subs.get(id);
     const state = subscriber.poll!;
     let taken: QueuedFrame[] = [];
     state.lastSeen = Date.now();
@@ -467,6 +473,7 @@ data: …`). */
           // a frame handed to it would be a frame nobody receives.
           if (signal?.aborted) return [];
           taken = subscriber.queue.takeAll();
+          for (const frame of taken) frame.taken++;
           return taken.map((frame) => frame.payload);
         } finally {
           state.parked--;
@@ -474,10 +481,10 @@ data: …`). */
         }
       },
       requeue: (frames: string[]) => {
-        if (frames.length === 0 || subscriber.ended) return;
-        subscriber.queue.insert(taken.filter((frame) => frames.includes(frame.payload)));
+        // By number, never by text: two frames may read the same.
+        const unwritten = frames.length > 0 ? taken.slice(-frames.length) : [];
         taken = [];
-        this.ledger.trim(id);
+        if (unwritten.length > 0 && this.subs.get(id) === session) this.putBack(id, subscriber, unwritten);
       },
     };
   }
@@ -692,7 +699,11 @@ data: …`). */
   private deliver(sub: LiveSubscriber, frame: QueuedFrame) {
     if (sub.ended) return;
     sub.queue.push(frame);
+    this.wake(sub);
+  }
 
+  /** Rouse a parked stream, or parked polls, to look at the queue again. */
+  private wake(sub: LiveSubscriber) {
     const wakeStream = sub.wake;
     sub.wake = null;
     wakeStream?.();
@@ -709,12 +720,7 @@ data: …`). */
   private endSubscriber(sub: LiveSubscriber) {
     if (sub.ended) return;
     sub.ended = true;
-
-    const wakeStream = sub.wake;
-    sub.wake = null;
-    wakeStream?.();
-
-    if (sub.poll) for (const wake of [...sub.poll.wakers]) wake();
+    this.wake(sub);
   }
 
   /**
@@ -733,9 +739,7 @@ data: …`). */
 
   /**
    * Remove a subscriber from its session, announcing an agent's departure once.
-   *
-   * The frames it never read go back to being held, unless somebody they are for is
-   * still there: that one has its own copy, and would get them twice.
+   * The frames it never read are handed on.
    */
   private removeSubscriber(sessionId: string, sub: LiveSubscriber) {
     const dir = this.subs.get(sessionId)?.get(sub.direction);
@@ -744,10 +748,57 @@ data: …`). */
     if (!dir || dir.get(sub.id) !== sub) return;
     dir.delete(sub.id);
 
-    const unread = sub.queue.takeAll().filter((frame) => this.readersOf(sessionId, sub.direction, frame).length === 0);
-    this.hold(sessionId, sub.direction, unread);
+    this.handOn(sessionId, sub.direction, sub.queue.takeAll());
     sub.queue.close();
     if (sub.direction === "outbound") this.announcePeer(sessionId, "notifications/peer_left", sub.id);
+  }
+
+  /**
+   * Find another reader for frames that one subscriber was sent and never got.
+   *
+   * One that any other subscriber was sent as well is dropped: it is in that queue, or
+   * was taken from it, and must not arrive twice. Being listed is not being sent it. A
+   * client that reconnected before its dead stream was noticed joined too late for the
+   * frame, and is the one waiting for it.
+   *
+   * The rest go to one subscriber each: the first to have joined since, or, if there is
+   * none, one whose own copy was dropped to stay within the session's limit. With no
+   * reader at all they are held.
+   */
+  private handOn(sessionId: string, direction: Direction, frames: QueuedFrame[]): void {
+    const scoped = this.anyIdentifiedSubscriber(sessionId);
+    const held: QueuedFrame[] = [];
+    const woken = new Set<LiveSubscriber>();
+
+    for (const frame of frames) {
+      if (frame.copies > 0 || frame.taken > 0) continue;
+      // As in addSubscriber: a reply whose asker is not known is for nobody while
+      // anyone on the session identifies itself.
+      const nobodys = scoped && frame.to === null && this.isReply(frame.payload);
+      const readers = nobodys ? [] : this.readersOf(sessionId, direction, frame);
+      const next = readers.find((sub) => sub.joinedAt >= frame.seq) ?? readers[0];
+      if (!next) {
+        held.push(frame);
+        continue;
+      }
+      next.queue.insert([frame]);
+      woken.add(next);
+    }
+
+    this.hold(sessionId, direction, held);
+    for (const sub of woken) this.wake(sub);
+  }
+
+  /** Take back frames that were on their way to a client and were never written. */
+  private putBack(sessionId: string, sub: LiveSubscriber, frames: QueuedFrame[]): void {
+    for (const frame of frames) frame.taken--;
+    if (sub.ended) {
+      this.handOn(sessionId, sub.direction, frames);
+    } else {
+      sub.queue.insert(frames);
+      this.wake(sub);
+    }
+    this.ledger.trim(sessionId);
   }
 
   /** Drop long-poll subscribers that stopped polling. Never one with a poll parked. */
@@ -828,7 +879,10 @@ export type PollResult =
        * ends. An aborted `signal` returns `[]` and takes nothing.
        */
       wait: (ms: number, signal?: AbortSignal) => Promise<string[]>;
-      /** Put frames back at the head of the queue — a response that could not be written. */
+      /**
+       * Put back what the last `wait` took and nobody wrote: all of it, or the end of
+       * it when the first ones were written. Counted, not compared by text.
+       */
       requeue: (frames: string[]) => void;
     };
 
@@ -838,9 +892,9 @@ export type SubscribeResult =
       ok: true;
       subscriberId: string;
       frames: AsyncGenerator<string, void, void>;
-      /** Leave. Frames never taken from `frames` are held again when nobody else has them. */
+      /** Leave. Frames never taken from `frames` go to another subscriber, unless one was sent them too. */
       unsubscribe: () => void;
-      /** Put back the frame just taken from `frames`, when nothing of it was written. */
+      /** Put back the frame last taken from `frames`, when nothing of it was written. */
       requeue: (frame: string) => void;
     };
 
