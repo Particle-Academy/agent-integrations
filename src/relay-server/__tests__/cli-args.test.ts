@@ -24,6 +24,13 @@ function ok(argv: string[], env: Record<string, string | undefined> = {}) {
 }
 
 describe("defaults", () => {
+  it("allows legacy query tokens by default and can disable them from flags or local environment", () => {
+    expect(ok([]).allowQueryTokens).toBe(true);
+    expect(ok(["--allow-query-tokens", "false"]).allowQueryTokens).toBe(false);
+    expect(ok([], { ALLOW_QUERY_TOKENS: "false" }).allowQueryTokens).toBe(false);
+    expect(ok(["--allow-query-tokens", "true"], { ALLOW_QUERY_TOKENS: "false" }).allowQueryTokens).toBe(true);
+    expect(parseRelayArgs(["--allow-query-tokens", "sometimes"], {}).ok).toBe(false);
+  });
   it("binds loopback on 8787 with `*` CORS and a 4h TTL", () => {
     const config = ok([]);
 

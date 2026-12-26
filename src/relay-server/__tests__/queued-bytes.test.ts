@@ -241,7 +241,7 @@ describe("over HTTP", () => {
     expect(refused.status).toBe(503);
     expect(refused.json).toEqual({ error: "relay_busy" });
     expect(refused.headers["retry-after"]).toBe("3");
-    expect(refused.headers["access-control-expose-headers"]).toBe("Retry-After");
+    expect(refused.headers["access-control-expose-headers"]).toBe("Retry-After, WWW-Authenticate");
   });
 
   it("exposes Retry-After on every route that answers with CORS headers", async () => {
@@ -249,7 +249,7 @@ describe("over HTTP", () => {
     await register(running.base, "cors-1");
     for (const path of ["register", "cors-1/inbox", "cors-1/outbox", "cors-1/events", "cors-1/poll", "cors-1/unregister"]) {
       const res = await call(`${running.base}/${path}`, { method: "OPTIONS", headers: { origin: "https://a.example" } });
-      expect(res.headers["access-control-expose-headers"], path).toBe("Retry-After");
+      expect(res.headers["access-control-expose-headers"], path).toBe("Retry-After, WWW-Authenticate");
     }
   });
 

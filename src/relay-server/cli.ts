@@ -34,6 +34,7 @@ async function main() {
 
   const { port, host, prefix, ttlMs, maxHeldFrames, maxQueuedBytesPerSession, maxQueuedBytes, cors } = config;
   const relay = createNodeRelay({
+    allowQueryTokens: config.allowQueryTokens,
     pathPrefix: prefix,
     ttlMs,
     maxHeldFrames,
@@ -91,6 +92,9 @@ Options:
                       Pass 0.0.0.0 to expose on all interfaces (prints a warning).
   --prefix <path>     URL path prefix (env: PREFIX). Default "".
   --ttl-ms <n>        Session TTL ms (env: TTL_MS). Default 14_400_000.
+  --allow-query-tokens <true|false>
+                      Accept legacy query credentials (env: ALLOW_QUERY_TOKENS).
+                      Default true; false requires Authorization: Bearer.
   --max-held-frames <n>
                       Frames held per session and direction while nobody reads
                       them (env: MAX_HELD_FRAMES). Default 64; 0 holds none.

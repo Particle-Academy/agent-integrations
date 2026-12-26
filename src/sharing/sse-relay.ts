@@ -12,17 +12,17 @@ import { emitActivity, onActivity } from "../presence/registry";
  * relay broker over Server-Sent Events (inbound) + POST (outbound).
  *
  * Wire model:
- *   - Browser opens an EventSource at `${baseUrl}/${sessionId}/events?token=…`.
+ *   - Browser opens fetch SSE or long-poll with `Authorization: Bearer …`.
  *     Each `event: mcp` carries one JSON-RPC frame from a remote client.
- *   - Browser POSTs JSON-RPC frames to `${baseUrl}/${sessionId}/outbox?token=…`
+ *   - Browser POSTs JSON-RPC frames to `${baseUrl}/${sessionId}/outbox`
  *     when the local server has a response/notification to send.
  *
  * The host provides the relay endpoint (any HTTP server). See the demo
  * `WhiteboardShareController` for the reference implementation.
  *
- * Token authentication is the host's job — this transport just carries the
- * token in the query string. For lower-trust deployments, layer signing on
- * top by wrapping `send` / `deliverFromRemote`.
+ * The host authenticates the token. A header-capable fancy-cf-relay peer is
+ * required for this transport; an older peer fails before any request. There
+ * is no automatic query-token fallback.
  */
 export type SseRelayOptions = RelaySendLimits & {
   /**
@@ -53,6 +53,8 @@ export type SseRelayOptions = RelaySendLimits & {
   token: string;
   /** Override fetch (testing / non-browser). Defaults to global fetch. */
   fetch?: typeof fetch;
+  /** A receive channel or its header-capable peer could not be used. No credentials or addresses are included. */
+  onReceiveError?: (error: Error) => void;
   /**
    * A frame was given up: the relay refused it, or never answered. The error names
    * the frame and the reason. The state also turns `error`, and back to `open` with
@@ -63,7 +65,6 @@ export type SseRelayOptions = RelaySendLimits & {
 
 export class SseRelayTransport implements Transport {
   private server?: MicroMcpServer;
-  private es?: EventSource;
   private channel?: RelayChannelHandle;
   /** `start()` has been called. It is set at once: connecting takes a while. */
   private started = false;
@@ -83,19 +84,24 @@ export class SseRelayTransport implements Transport {
   private sendFailed = false;
 
   constructor(options: SseRelayOptions) {
+    if (/[?#]/.test(options.baseUrl) || !/^[A-Za-z0-9._~+\/-]+=*$/.test(options.token)) {
+      throw new Error("relay header transport requires a credential-free base address and a valid Bearer token");
+    }
     this.opts = options;
     this.expectedToken = options.token;
     this.sender = new FrameSender({
-      post: async (body, signal) =>
-        (this.opts.fetch ?? fetch)(
-          `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/outbox?token=${encodeURIComponent(this.opts.token)}`,
+      post: async (body, signal) => {
+        try { return await (this.opts.fetch ?? fetch)(
+          `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/outbox`,
           {
             method: "POST",
-            headers: { "content-type": "application/json", "accept": "application/json" },
+            headers: { "content-type": "application/json", "accept": "application/json", authorization: `Bearer ${this.opts.token}` },
+            redirect: "manual",
             body,
             signal,
           },
-        ),
+        ); } catch { throw new Error("relay send request failed"); }
+      },
       onSent: () => {
         if (this.sendFailed) this.setState("open");
       },
@@ -126,31 +132,42 @@ export class SseRelayTransport implements Transport {
   }
 
   private async openReceiveLeg(): Promise<void> {
+    let capable = false;
     try {
       // Prefer @particle-academy/fancy-cf-relay's adaptive channel (auto SSE↔
       // long-poll with Cloudflare detection) so the receive leg survives a
       // Cloudflare HTTP/3 (QUIC) edge that resets long-lived SSE streams. It's an
-      // OPTIONAL peer: if it isn't installed, fall back to a plain EventSource.
-      const { createRelayChannel } = await import("@particle-academy/fancy-cf-relay");
+      // The header capability is checked before calling an older peer, whose
+      // receive URL would otherwise carry the token in its query.
+      const peer = await import("@particle-academy/fancy-cf-relay");
       if (this.disposed) return;
-      const channel = createRelayChannel({
+      if (!("supportsHeaderTokens" in peer) || peer.supportsHeaderTokens !== true) {
+        throw new Error("header-capable peer required");
+      }
+      capable = true;
+      const settings = {
         baseUrl: this.opts.baseUrl,
         session: this.opts.sessionId,
         token: this.opts.token,
-        transport: "auto",
-        receiveDirection: "inbound",
-        sendPath: "outbox",
-        onFrame: (raw) => {
+        tokenTransport: "header" as const,
+        transport: "auto" as const,
+        receiveDirection: "inbound" as const,
+        sendPath: "outbox" as const,
+        onFrame: (raw: string) => {
           if (this.channel === channel) void this.handleInbound(raw);
         },
         onOpen: () => {
           if (this.channel === channel) this.markOpen();
         },
         onError: () => {
-          if (this.channel === channel) this.setState("error");
+          if (this.channel === channel) {
+            this.setState("error");
+            this.opts.onReceiveError?.(new Error("relay receive channel failed"));
+          }
         },
         fetchImpl: this.opts.fetch,
-      });
+      };
+      const channel: RelayChannelHandle = peer.createRelayChannel(settings);
       this.channel = channel;
       try {
         await channel.start();
@@ -162,23 +179,11 @@ export class SseRelayTransport implements Transport {
       this.channel?.stop();
       this.channel = undefined;
       if (this.disposed) return;
-      try {
-        this.startSse();
-      } catch (thrown) {
-        console.error("[relay] the receive channel could not be opened", thrown);
-        this.setState("error");
-      }
+      const error = new Error(capable ? "relay header receive channel could not be opened" : "relay requires a header-capable fancy-cf-relay peer; automatic query fallback is disabled");
+      console.error("[relay] " + error.message);
+      this.setState("error");
+      this.opts.onReceiveError?.(error);
     }
-  }
-
-  /** Fallback receive leg: a plain EventSource (no fancy-cf-relay installed). */
-  private startSse(): void {
-    const url = `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/events?token=${encodeURIComponent(this.opts.token)}`;
-    const es = new EventSource(url, { withCredentials: false });
-    this.es = es;
-    es.addEventListener("open", () => this.markOpen());
-    es.addEventListener("mcp", (ev: MessageEvent) => void this.handleInbound(ev.data));
-    es.addEventListener("error", () => this.setState("error")); // EventSource auto-reconnects
   }
 
   /** Mark the channel live + flush any queued outbound frames. */
@@ -214,8 +219,6 @@ export class SseRelayTransport implements Transport {
     const channel = this.channel;
     this.channel = undefined;
     channel?.stop();
-    this.es?.close();
-    this.es = undefined;
     // Calls close() back, which has nothing left to do.
     this.server?.detach(this);
     this.peers.clear();
@@ -310,9 +313,9 @@ export class SseRelayTransport implements Transport {
     for (const listener of this.frameListeners) {
       try {
         listener(message);
-      } catch (thrown) {
+      } catch {
         // A log that breaks must not cost the agent its tool call.
-        console.error("[relay] an onFrame listener threw", thrown);
+        console.error("[relay] an onFrame listener threw");
       }
       if (this.disposed) return; // the listener closed us
     }

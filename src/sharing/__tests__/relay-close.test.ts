@@ -17,15 +17,24 @@ type Leg = { open(): void; error(): void; deliver(raw: string): void; readonly l
 
 const relay = vi.hoisted(() => ({
   installed: true,
+  stream: false,
   created: [] as unknown[],
   /** Holds `start()` back, as fancy-cf-relay does while it looks for Cloudflare. */
   startGate: undefined as Promise<void> | undefined,
 }));
 
 vi.mock("@particle-academy/fancy-cf-relay", () => ({
+  supportsHeaderTokens: true,
   get createRelayChannel() {
     if (!relay.installed) throw new Error("not installed");
     return (options: { onFrame(raw: string): void; onOpen(): void; onError(): void }) => {
+      if (relay.stream) {
+        const stream = new FakeEventSource();
+        stream.addEventListener("open", () => options.onOpen());
+        stream.addEventListener("error", () => options.onError());
+        stream.addEventListener("mcp", (event) => options.onFrame((event as { data: string }).data));
+        return { start: async () => {}, stop: () => stream.close() };
+      }
       let live = false;
       relay.created.push({
         open: () => options.onOpen(),
@@ -103,6 +112,7 @@ function share(options: Partial<SseRelayOptions> = {}, act: () => unknown = () =
 beforeEach(() => {
   relay.created = [];
   relay.installed = true;
+  relay.stream = false;
   relay.startGate = undefined;
   sourceFails = false;
   vi.stubGlobal("EventSource", FakeEventSource);
@@ -113,11 +123,11 @@ afterEach(() => {
 });
 
 describe.each([
-  ["relay channel", true],
-  ["EventSource fallback", false],
-])("%s", (_name, installed) => {
+  ["poll-style peer channel", false],
+  ["fetch-stream-style peer channel", true],
+])("%s", (_name, stream) => {
   beforeEach(() => {
-    relay.installed = installed;
+    relay.stream = stream;
   });
 
   it("start() again opens nothing more, and close() leaves no channel that runs a tool", async () => {

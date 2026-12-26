@@ -165,9 +165,10 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
 
   const unregister = (descriptor: SessionDescriptor) => {
     const csrf = options.csrfToken?.() ?? "";
-    void fetch(`${relayBaseUrl}/${descriptor.id}/unregister?token=${encodeURIComponent(descriptor.token)}`, {
+    void fetch(`${relayBaseUrl}/${descriptor.id}/unregister`, {
       method: "POST",
-      headers: { "content-type": "application/json", "x-csrf-token": csrf },
+      headers: { "content-type": "application/json", "x-csrf-token": csrf, authorization: `Bearer ${descriptor.token}` },
+      redirect: "manual",
     }).catch(() => {});
   };
 

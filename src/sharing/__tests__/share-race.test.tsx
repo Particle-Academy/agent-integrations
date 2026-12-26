@@ -10,9 +10,13 @@ import { useCoBrowseSession, type CoBrowseSession } from "../use-co-browse-sessi
  * nobody held: the page stayed open to the agent after the human had stopped sharing.
  */
 
-vi.mock("@particle-academy/fancy-cf-relay", () => {
-  throw new Error("not installed");
-});
+vi.mock("@particle-academy/fancy-cf-relay", () => ({
+  supportsHeaderTokens: true,
+  createRelayChannel: () => {
+    let stream: FakeEventSource;
+    return { start: async () => { stream = new FakeEventSource(); }, stop: () => stream?.close() };
+  },
+}));
 
 let sources: Array<{ live: boolean }> = [];
 class FakeEventSource {
@@ -28,6 +32,7 @@ class FakeEventSource {
 
 let registrations: Array<() => void> = [];
 let urls: string[] = [];
+let requests: Array<{ url: string; init?: RequestInit }> = [];
 const settle = (ms = 40) => act(async () => new Promise<void>((r) => setTimeout(r, ms)));
 const answerAll = async () => {
   await act(async () => registrations.splice(0).forEach((answer) => answer()));
@@ -40,9 +45,11 @@ beforeEach(() => {
   sources = [];
   registrations = [];
   urls = [];
+  requests = [];
   vi.stubGlobal("EventSource", FakeEventSource);
-  vi.stubGlobal("fetch", (url: string) => {
+  vi.stubGlobal("fetch", (url: string, init?: RequestInit) => {
     urls.push(url);
+    requests.push({ url, init });
     const answer = new Response('{"ok":true}', { status: 200 });
     if (!url.endsWith("/register")) return Promise.resolve(answer);
     return new Promise<Response>((resolve) => registrations.push(() => resolve(answer)));
@@ -73,6 +80,17 @@ describe("useCoBrowseSession", () => {
     expect(sources).toHaveLength(1);
     act(() => m.session().stopShare());
     expect(live()).toBe(0);
+  });
+
+  it("unregisters an abandoned registration using a header, never the credential in an address", async () => {
+    const m = mount();
+    void m.session().startShare();
+    act(() => m.session().stopShare());
+    await answerAll();
+    const token = JSON.parse(String(requests.find((request) => request.url.endsWith("/register"))!.init!.body)).token;
+    const request = requests.find((request) => request.url.includes("/unregister"))!;
+    expect(request.url).not.toContain("token=");
+    expect(new Headers(request.init?.headers).get("authorization")).toBe(`Bearer ${token}`);
   });
 
   it("opens none when sharing was stopped before the relay answered, and says so to the relay", async () => {
@@ -142,5 +160,16 @@ describe("SharedWhiteboard", () => {
     expect(live()).toBe(1);
     view.unmount();
     expect(live()).toBe(0);
+  });
+
+  it("unregisters with a header when sharing stops", async () => {
+    const view = render(<SharedWhiteboard />);
+    await press(view.container, ".fai-share__start");
+    await answerAll();
+    await press(view.container, ".fai-share__stop");
+    const token = JSON.parse(String(requests.find((request) => request.url.endsWith("/register"))!.init!.body)).token;
+    const request = requests.find((request) => request.url.includes("/unregister"))!;
+    expect(request.url).not.toContain("token=");
+    expect(new Headers(request.init?.headers).get("authorization")).toBe(`Bearer ${token}`);
   });
 });

@@ -11,6 +11,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **BREAKING, unreleased transport work:** relay clients use Bearer headers and fetch-based browser streams. `SseRelayTransport` requires a header-capable `fancy-cf-relay` peer and reports older or missing peers before making requests. Automatic fallback to query credentials is not included; a new client cannot authenticate to an older query-only relay. Upgrade the relay and peer together before using this transport.
+
+### Added
+
+- The Node relay accepts Bearer headers on all session routes, refuses empty, repeated or conflicting credentials, and exposes its Bearer 401 challenge through the existing CORS policy. Legacy query clients remain enabled by default; `allowQueryTokens: false` or `--allow-query-tokens false` refuses query credentials.
+- Browser posts, session teardown and terminal recipes carry credentials in headers. Receive and network diagnostics omit credentials and request addresses.
+
 ## [0.71.1] - 2026-12-24
 
 ### Security

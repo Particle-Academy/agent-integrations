@@ -34,8 +34,8 @@ export function describeSession(id: string, token: string): SessionDescriptor {
  * The token goes in the `#fragment`, never the `?query`: a fragment is never
  * transmitted to the server, so it can't leak through access/proxy logs or the
  * `Referer` header sent to third-party assets on the page. The recipient reads
- * it back with {@link readSessionFromUrl}. (The on-wire relay leg still sends
- * `?token=` today — moving that off the query is the larger transport change.)
+ * it back with {@link readSessionFromUrl}. The transport sends that credential
+ * in a Bearer header; older query clients remain a relay compatibility option.
  */
 export function buildShareUrl(
   descriptor: SessionDescriptor,

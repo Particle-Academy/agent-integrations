@@ -96,6 +96,11 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
 - **One inbound subscriber per page.** The relay gives the frames it held to the first
   subscriber only. To log frames, use `transport.onFrame(listener)`, not a second
   `/events` stream.
+- **Header transport:** `SseRelayTransport` asks for a header-capable
+  `fancy-cf-relay` peer and refuses older peers before any request. New clients
+  use Bearer headers and fetch SSE; they do not fall back to query credentials.
+  Upgrade the relay and peer together. The Node relay keeps query support for
+  older clients unless `allowQueryTokens: false` is set.
 - Full host obligations: the README's "Security / host obligations" section.
 
 ## When you build with this kit

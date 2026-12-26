@@ -254,9 +254,10 @@ export function SharedWhiteboard({
   const unregister = async (desc: SessionDescriptor) => {
     if (!shareBaseUrl) return;
     const csrf = (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement | null)?.content ?? "";
-    await fetch(`${shareBaseUrl}/${desc.id}/unregister?token=${encodeURIComponent(desc.token)}`, {
+    await fetch(`${shareBaseUrl}/${desc.id}/unregister`, {
       method: "POST",
-      headers: { "x-csrf-token": csrf, accept: "application/json" },
+      headers: { "x-csrf-token": csrf, accept: "application/json", authorization: `Bearer ${desc.token}` },
+      redirect: "manual",
     }).catch(() => {});
   };
 

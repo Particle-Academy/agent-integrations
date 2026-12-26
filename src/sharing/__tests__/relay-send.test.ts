@@ -11,10 +11,23 @@ import type { JsonRpcMessage } from "../../mcp/types";
  * the frame was NOT accepted; only that one is sent again.
  */
 
-// Not installed, so the transport uses a plain EventSource, which the test drives.
-vi.mock("@particle-academy/fancy-cf-relay", () => {
-  throw new Error("not installed");
-});
+// Drive a header-capable peer's receive callbacks; the production transport
+// cannot use a query-token EventSource fallback.
+vi.mock("@particle-academy/fancy-cf-relay", () => ({
+  supportsHeaderTokens: true,
+  createRelayChannel: (options: { onOpen(): void; onFrame(raw: string): void; onError(): void }) => {
+    let stream: FakeEventSource;
+    return {
+      start: async () => {
+        stream = new FakeEventSource();
+        stream.addEventListener("open", () => options.onOpen());
+        stream.addEventListener("mcp", (event) => options.onFrame((event as { data: string }).data));
+        stream.addEventListener("error", () => options.onError());
+      },
+      stop: () => stream?.close(),
+    };
+  },
+}));
 
 class FakeEventSource {
   static last: FakeEventSource;

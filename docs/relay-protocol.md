@@ -44,10 +44,27 @@ For direct peer connections (no server hop), open a data channel and pipe frames
 
 ### SSE + POST tunnel (the HTTP relay)
 
+Session authentication accepts `Authorization: Bearer <token>`. The header is
+used on inbox, outbox, events, poll and unregister; registration still uses its
+JSON body. New clients send headers without query credentials. Browser SSE uses
+fetch so it can set Authorization. A 401 carries `WWW-Authenticate: Bearer`,
+which the Node relay exposes to allowed origins through CORS.
+
+Older clients may keep sending `?token=` unless the Node relay is configured
+with `allowQueryTokens: false` (CLI `--allow-query-tokens false`, environment
+`ALLOW_QUERY_TOKENS=false`). A repeated or empty Authorization field is refused;
+if both forms are supplied, their values must match. With query credentials
+disabled, any token query parameter is refused, even beside a valid header.
+New clients do not automatically fall back to query tokens. They cannot
+authenticate to a query-only relay; deploy a header-capable relay first.
+
 What the bundled Node relay (`agent-integrations-relay`, see
 [relay-server.md](./relay-server.md)) and the PHP relay in px-ui-sandbox both
 serve. Every route sits under the relay's base URL, with the session id as the
 first path segment:
+
+The route list below shows the legacy query form. Header callers omit the
+`token` parameter and keep every other route and parameter unchanged.
 
 ```
 POST {base}/register                                   { session, token }

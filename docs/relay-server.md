@@ -11,6 +11,15 @@ across restarts.
 
 ## When you need a relay
 
+The unreleased header transport authenticates every session route with
+`Authorization: Bearer <token>`. Query tokens remain accepted for older
+clients by default. Set `allowQueryTokens: false`, pass
+`--allow-query-tokens false`, or set `ALLOW_QUERY_TOKENS=false` to refuse them.
+Conflicting header/query credentials, empty headers and repeated Authorization
+fields are refused. A 401 advertises Bearer and exposes that challenge through
+the existing CORS policy. New browser clients use fetch SSE and do not fall
+back automatically to query credentials; upgrade query-only relays first.
+
 - **In-process agents** (an AI assistant rendered inside the same React tree)
   don't need a relay — use `attachInProcess(server)` directly. The relay is for
   *external* agents whose process can't reach the browser tab.

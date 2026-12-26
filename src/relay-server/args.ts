@@ -19,6 +19,7 @@ import { describeCorsPolicy, parseCorsOrigins, type CorsPolicy } from "./cors";
 export type SettingSource = "flag" | "env" | "default";
 
 export type RelayCliConfig = {
+  allowQueryTokens: boolean;
   port: number;
   host: string;
   prefix: string;
@@ -36,9 +37,10 @@ export type RelayCliConfig = {
 
 export type ParseResult = { ok: true; config: RelayCliConfig } | { ok: false; error: string };
 
-type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors";
+type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors" | "allowQueryTokens";
 
 const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
+  allowQueryTokens: { flag: "--allow-query-tokens", env: "ALLOW_QUERY_TOKENS", fallback: "true" },
   port: { flag: "--port", env: "PORT", fallback: "8787" },
   // Loopback by default: this relay fronts terminal_run (RCE) and register is
   // unauthenticated, so it must not listen on all interfaces unless the
@@ -104,6 +106,9 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
   }
 
   const named = (key: Key) => (sources[key] === "env" ? SETTINGS[key].env : SETTINGS[key].flag);
+  if (raw.allowQueryTokens !== "true" && raw.allowQueryTokens !== "false") {
+    return { ok: false, error: `${named("allowQueryTokens")} must be true or false` };
+  }
 
   const port = Number(raw.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -147,6 +152,7 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
   return {
     ok: true,
     config: {
+      allowQueryTokens: raw.allowQueryTokens === "true",
       port,
       host: raw.host,
       prefix: raw.prefix,

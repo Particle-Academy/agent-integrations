@@ -1,5 +1,6 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { URL } from "node:url";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { RelayBroker, type RelayBrokerOptions } from "./core";
 import { allowOriginFor, parseCorsOrigins, type CorsPolicy } from "./cors";
 
@@ -43,6 +44,8 @@ export function pollWaitMs(raw: string | null | undefined): number {
 }
 
 export type NodeRelayOptions = RelayBrokerOptions & {
+  /** Accept legacy query credentials. Set false to refuse any token query parameter. Default true. */
+  allowQueryTokens?: boolean;
   /** URL path prefix (without trailing slash). Default `""` — handlers
    *  expect paths like `/register`, `/{id}/inbox`, etc. directly. */
   pathPrefix?: string;
@@ -114,7 +117,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     // `authorization` is forward-compat for a header-borne session token.
     res.setHeader("access-control-allow-headers", "content-type, x-csrf-token, accept, authorization");
     // Without this a page on another origin cannot read how long to wait on a 503.
-    res.setHeader("access-control-expose-headers", "Retry-After");
+    res.setHeader("access-control-expose-headers", "Retry-After, WWW-Authenticate");
     res.setHeader("access-control-max-age", "86400");
   }
 
@@ -139,6 +142,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
 
   function json(res: ServerResponse, status: number, body: unknown): void {
     res.statusCode = status;
+    if (status === 401) res.setHeader("www-authenticate", "Bearer");
     res.setHeader("content-type", "application/json");
     res.end(JSON.stringify(body));
   }
@@ -147,6 +151,28 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     const host = req.headers.host || "x";
     const u = new URL(req.url || "/", `http://${host}`);
     return u.searchParams;
+  }
+
+  /** A present but malformed header never falls back to a query credential. */
+  function sessionToken(req: IncomingMessage): string | null {
+    const query = getQuery(req).getAll("token");
+    if (query.length > 1 || (opts.allowQueryTokens === false && query.length > 0)) return null;
+    let fields = 0;
+    for (let index = 0; index < req.rawHeaders.length; index += 2) {
+      if (req.rawHeaders[index].toLowerCase() === "authorization") fields += 1;
+    }
+    if (fields > 1) return null;
+    const authorization = req.headers.authorization;
+    if (authorization === undefined && fields === 0) return query[0] || null;
+    if (typeof authorization !== "string") return null;
+    const match = /^Bearer ([^\s,]+)$/i.exec(authorization);
+    if (!match) return null;
+    const token = match[1];
+    if (query.length && !timingSafeEqual(
+      createHash("sha256").update(token).digest(),
+      createHash("sha256").update(query[0]).digest(),
+    )) return null;
+    return token;
   }
 
   function getPathname(req: IncomingMessage): string {
@@ -186,7 +212,8 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       if (req.method !== "POST") return json(res, 405, { error: "method_not_allowed" });
       const session = extractSession(req, prefix);
       if (!session) return json(res, 400, { error: "missing_session" });
-      const token = getQuery(req).get("token") ?? "";
+      const token = sessionToken(req);
+      if (token === null) return json(res, 401, { error: "invalid_token" });
 
       if (direction === "unregister") {
         // Unregistering a session that is already gone is a SUCCESS, not an
@@ -249,7 +276,8 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     const session = extractSession(req, prefix);
     if (!session) return json(res, 400, { error: "missing_session" });
     const q = getQuery(req);
-    const token = q.get("token") ?? "";
+    const token = sessionToken(req);
+    if (token === null) return json(res, 401, { error: "invalid_token" });
     const direction = q.get("direction") === "outbound" ? "outbound" : "inbound";
 
     // The SAME `client` the agent posts under, so a reply can find its way
@@ -264,6 +292,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       // a wrong or missing token. EventSource treats either as final, so a
       // browser stops reconnecting to a page that is gone.
       res.statusCode = sub.reason === "session_gone" ? 410 : 401;
+      if (res.statusCode === 401) res.setHeader("www-authenticate", "Bearer");
       res.setHeader("content-type", "text/event-stream");
       res.write(`event: error\ndata: ${sub.reason}\n\n`);
       return res.end();
@@ -331,7 +360,9 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     const q = getQuery(req);
     const direction = q.get("direction") === "outbound" ? "outbound" : "inbound";
 
-    const attached = broker.poll(session, q.get("token") ?? "", direction, {
+    const token = sessionToken(req);
+    if (token === null) return json(res, 401, { error: "invalid_token" });
+    const attached = broker.poll(session, token, direction, {
       subscriber: q.get("subscriber") ?? undefined,
       client: q.get("client") ?? undefined,
     });

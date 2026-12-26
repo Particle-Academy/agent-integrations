@@ -9,9 +9,21 @@ import { SharedWhiteboard } from "../SharedWhiteboard";
  * log's stream opened first, so an early `tools/call` was logged and never run.
  */
 
-vi.mock("@particle-academy/fancy-cf-relay", () => {
-  throw new Error("not installed");
-});
+vi.mock("@particle-academy/fancy-cf-relay", () => ({
+  supportsHeaderTokens: true,
+  createRelayChannel: (options: { baseUrl: string; onOpen(): void; onFrame(raw: string): void; onError(): void }) => {
+    let stream: FakeEventSource;
+    return {
+      start: async () => {
+        stream = new FakeEventSource(options.baseUrl);
+        stream.addEventListener("open", () => options.onOpen());
+        stream.addEventListener("mcp", (event) => options.onFrame((event as { data: string }).data));
+        stream.addEventListener("error", () => options.onError());
+      },
+      stop: () => stream?.close(),
+    };
+  },
+}));
 
 class FakeEventSource {
   static all: FakeEventSource[] = [];

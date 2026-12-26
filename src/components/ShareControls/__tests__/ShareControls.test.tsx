@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it } from "vitest";
-import { cleanup, render, screen } from "../../../test-dom";
+import { act, cleanup, render, screen } from "../../../test-dom";
 import { ShareControls } from "../ShareControls";
 import type { AgentActivity } from "../../AgentPanel";
 
@@ -30,6 +30,13 @@ const activity = (over: Partial<AgentActivity> = {}): AgentActivity => ({
 afterEach(cleanup);
 
 describe("ShareControls", () => {
+  it("generates terminal recipes with Bearer headers and credential-free request addresses", () => {
+    const { container } = render(<ShareControls session={session} onStart={() => {}} onStop={() => {}} />);
+    act(() => screen.getByRole("tab", { name: /curl recipe/i }).click());
+    const recipe = container.querySelector("pre")!.textContent;
+    expect(recipe).toContain("Authorization: Bearer secret-token-value");
+    expect(recipe).not.toContain("?token=");
+  });
   it("shows the connect instructions before an agent arrives", () => {
     render(<ShareControls session={session} onStart={() => {}} onStop={() => {}} />);
 

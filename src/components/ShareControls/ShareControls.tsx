@@ -254,24 +254,28 @@ function buildCurlRecipe(session: SessionDescriptor): string {
     typeof window !== "undefined"
       ? `${window.location.protocol}//${window.location.host}`
       : "http://localhost";
-  const inbox = `${base}/agent-relay/${session.id}/inbox?token=${session.token}`;
-  const events = `${base}/agent-relay/${session.id}/events?token=${session.token}`;
+  const inbox = `${base}/agent-relay/${session.id}/inbox`;
+  const events = `${base}/agent-relay/${session.id}/events`;
+  const authorization = `-H 'Authorization: Bearer ${session.token}'`;
   return [
     `# 1) In one terminal, subscribe to server-pushed frames (SSE)`,
-    `curl -N "${events}"`,
+    `curl -N "${events}" ${authorization}`,
     ``,
     `# 2) In another terminal, send an initialize handshake`,
     `curl -X POST "${inbox}" \\`,
+    `  ${authorization} \\`,
     `  -H 'content-type: application/json' \\`,
     `  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'`,
     ``,
     `# 3) List the tools the bridge exposes`,
     `curl -X POST "${inbox}" \\`,
+    `  ${authorization} \\`,
     `  -H 'content-type: application/json' \\`,
     `  -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'`,
     ``,
     `# 4) Add a sticky note`,
     `curl -X POST "${inbox}" \\`,
+    `  ${authorization} \\`,
     `  -H 'content-type: application/json' \\`,
     `  -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"whiteboard_add_sticky","arguments":{"x":300,"y":300,"text":"hello from curl"}}}'`,
   ].join("\n");
