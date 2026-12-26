@@ -237,6 +237,16 @@
         "default": "./dist/bridges-features.cjs"
       }
     },
+    "./bridges/audio": {
+      "import": {
+        "types": "./dist/bridges/audio.d.ts",
+        "default": "./dist/bridges-audio.js"
+      },
+      "require": {
+        "types": "./dist/bridges/audio.d.cts",
+        "default": "./dist/bridges-audio.cjs"
+      }
+    },
     "./bridges/passkeys": {
       "import": {
         "types": "./dist/bridges/passkeys.d.ts",

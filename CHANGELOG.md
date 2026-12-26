@@ -11,6 +11,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `registerAudioBridge` (`/bridges/audio`) for `@particle-academy/fancy-audio`: list, read
+  and summarise signals, read the capture state, read and propose the modulation graph, read
+  its outputs. Values of a live capture stay closed until the person shared that capture.
+  No tool starts a capture or turns on sharing. The adapter is typed structurally, so there
+  is no new dependency.
+
 ## [0.71.1] - 2026-12-24
 
 ### Security

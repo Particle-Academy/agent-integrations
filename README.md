@@ -96,6 +96,7 @@ Every bridge has a matching subpath if you'd rather import surgically:
 | screens             | `…/bridges/screens`                                    |
 | screen contents     | `…/bridges/screen-doc`                                 |
 | passkeys            | `…/bridges/passkeys`                                   |
+| audio signals       | `…/bridges/audio`                                      |
 | sign (e-signature)  | `…/bridges/sign`                                       |
 | agent chat          | `…/bridges/agent-chat`                                 |
 | content reactions   | `…/bridges/content-reaction`                           |
@@ -978,6 +979,29 @@ to you:
   `confirm` argument that would apply it (revoking the last passkey is a lockout).
   `passkey_list` re-projects onto the public summary fields, so handing it your
   ORM model cannot leak a public key, a user handle, or a signature counter.
+- **Audio values can leave the browser through the bridge.** `registerAudioBridge`
+  (fancy-audio) never carries audio, but level, silence or onsets can still show that
+  somebody is present or speaking, and the agent may pass them on. So for a microphone, a
+  shared tab or an element playing a live stream, `audio_read_signals`,
+  `audio_summarize_signals` and `audio_read_outputs` answer "the person has not shared live
+  audio" until the app called `input.setLiveSharing(true)` from that person's own click.
+  Sharing ends when the capture stops or its source changes, and nothing measured before it
+  is given afterwards. Files, stream addresses and ordinary media elements are readable by
+  default. No tool can start a capture or turn on sharing. `audio_replace_modulation`
+  **stages** a graph for `bridge.confirm(id)`.
+
+  ```ts
+  import { AudioInput, SIGNALS } from "@particle-academy/fancy-audio";
+  import { Modulator } from "@particle-academy/fancy-audio/modulate";
+  import { registerAudioBridge } from "@particle-academy/agent-integrations/bridges/audio";
+
+  const input = new AudioInput();
+  const modulator = new Modulator();
+  const bridge = registerAudioBridge(host, {
+    adapter: { input, signals: SIGNALS, modulator },
+    onPending: (proposal) => showProposal(proposal), // its Accept button calls bridge.confirm(proposal.id)
+  });
+  ```
 - **Agent chat is for a co-driving agent, never the agent in the turn.**
   `registerAgentChatBridge` (fancy-chat-ui) reads the thread (`chat_read`, after a
   seq cursor), the status (`chat_status`) and the waiting approvals and questions

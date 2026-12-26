@@ -13,6 +13,7 @@ import { MemoryHumanPlusEventStore } from "../../human-plus/events";
 import { registerTerminalBridge } from "../terminal";
 import { registerCatalogBridge, type CatalogBridgeAdapter, type CatalogProduct, type CatalogPrice } from "../catalog";
 import { registerFeaturesBridge, type FeaturesBridgeAdapter } from "../features";
+import { registerAudioBridge, type AudioInputLike, type AudioModulatorLike } from "../audio";
 import { registerFilesBridge, type FilesBridgeAdapter } from "../files";
 import { registerContentReactionBridge, type ContentReactionBridgeAdapter } from "../content-reaction";
 
@@ -152,6 +153,27 @@ describe("registerCmsBridge — confirmBy", () => {
 
   it("confirmBy: 'agent' restores cms_confirm", () => {
     expect(names(setup("agent").host)).toContain("cms_confirm");
+  });
+});
+
+describe("registerAudioBridge — always human, no opt-in", () => {
+  it("no tool, called with anything, uses a staged graph", async () => {
+    const host = new ToolRegistry();
+    const replace = vi.fn(() => ({ ok: true as const, graph: {} }));
+    const modulator: AudioModulatorLike = { graph: {}, validate: (graph) => ({ ok: true, graph }), replace, snapshot: () => ({}), reset: () => {} };
+    const input: AudioInputLike = {
+      state: { status: "idle", source: null, permission: "unknown", capturing: false, sharing: "not-live", mode: null, stopReason: null, error: null },
+      signals: [0],
+      on: () => () => {},
+    };
+    const bridge = registerAudioBridge(host, { adapter: { input, signals: { time: 0 }, modulator } });
+    const staged = (await host.callTool("audio_replace_modulation", { graph: {} })).structuredContent as Record<string, unknown>;
+    const pendingId = staged.pendingId as string;
+    expect(names(host).filter((n) => SELF_CONFIRM.test(n))).toEqual([]);
+    await sweep(host, { id: pendingId, pendingId, graph: {} });
+    expect(replace).not.toHaveBeenCalled();
+    expect(bridge.confirm(bridge.pending()!.id)).toBe(true);
+    expect(replace).toHaveBeenCalledTimes(1);
   });
 });
 
