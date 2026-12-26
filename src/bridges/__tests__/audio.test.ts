@@ -143,6 +143,19 @@ describe("the tool list", () => {
   });
 });
 
+describe("the signals given without names", () => {
+  it("hold the low, mid and high ranges, but not the single bands and pitch classes", async () => {
+    const all = ["level.rms", "time", "chroma.c", "band.0", "band.31", "onset.0", "onset", "band.low", "onset.high", "spectrum.brightness"];
+    const input = Object.assign(new FakeInput(), { signals: new Float32Array(all.length) });
+    const host = new ToolRegistry();
+    registerAudioBridge(host, { adapter: { input, signals: Object.fromEntries(all.map((n, i) => [n, i])) } });
+    input.open("file", "not-live");
+    const r = await host.callTool("audio_read_signals", {});
+    const { values } = r.structuredContent as { values: Record<string, number> };
+    expect(Object.keys(values)).toEqual(["level.rms", "time", "onset", "band.low", "onset.high", "spectrum.brightness"]);
+  });
+});
+
 describe("a live capture that is not shared", () => {
   it.each(["microphone", "tab"])("gives no value from a %s through any tool", async (kind) => {
     const ctx = setup();

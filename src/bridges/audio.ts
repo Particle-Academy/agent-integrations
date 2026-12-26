@@ -304,7 +304,7 @@ export function registerAudioBridge(host: ToolHost, options: AudioBridgeOptions)
 
   const pick = (args: JsonObject): string[] => {
     const { names } = args;
-    if (names === undefined) return allNames.filter((n) => !/^(band|onset|chroma)[.]/.test(n));
+    if (names === undefined) return allNames.filter((n) => !/^(band|onset)[.][0-9]|^chroma[.]/.test(n));
     if (!Array.isArray(names) || names.length === 0 || names.length > allNames.length) {
       throw new Error(`names must be a list of 1 to ${allNames.length} signal names.`);
     }
@@ -339,7 +339,7 @@ export function registerAudioBridge(host: ToolHost, options: AudioBridgeOptions)
 
   reg(
     "audio_list_signals",
-    "List the names of the signals that audio input measures, such as level.rms, tempo.bpm, band.0. Names only, no values.",
+    "List the names of the signals that audio input measures, such as level.rms, tempo.bpm, band.low, onset.high, band.0. Names only, no values.",
     {},
     [],
     () => json({ signals: allNames, count: allNames.length }),
