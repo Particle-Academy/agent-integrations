@@ -50,6 +50,7 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
 - **Bridges** live on subpaths: `/bridges/whiteboard`, `/bridges/flow`,
   `/bridges/sheets`, `/bridges/forms`, `/bridges/code`, `/bridges/charts`,
   `/bridges/screens`, `/bridges/terminal`, `/bridges/files`, `/bridges/passkeys`,
+  `/bridges/audio`,
   `/bridges/sign`, `/bridges/agent-chat`, `/bridges/graph`, and more (see
   `exports` in `package.json`).
 - **`registerGraphBridge`** (`/bridges/graph`) is view-only over a fancy-graph
@@ -88,6 +89,11 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
   `registerFilesBridge`, and `realpath` on the host side as well.
 - **Passkeys, agent chat and sign bridges cannot act for the human** (no
   ceremony, no approving, no sending, no signing). That is by design.
+- **Audio values can show that somebody is present or speaking.** `registerAudioBridge`
+  lets them leave the browser, so for a live capture it gives none until the person turned
+  on sharing: `input.setLiveSharing(true)`, from their own click. Never call that for an
+  agent or by default. No tool starts a capture or turns on sharing. Pass the modulator that is
+  fed from the same `input`, and no other: the bridge decides by that input alone.
 - **Behind Cloudflare**, install `@particle-academy/fancy-cf-relay` so the
   browser long-polls instead of holding SSE.
 - **A frame to the relay can fail.** Pass `onError` to `attachSseRelay` (`onRelayError`

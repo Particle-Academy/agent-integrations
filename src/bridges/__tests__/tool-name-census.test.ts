@@ -23,6 +23,7 @@ import { registerGridBridge } from "../grid";
 import { registerMapBridge } from "../map";
 import { registerNavigationBridge } from "../navigation";
 import { registerPasskeyBridge } from "../passkeys";
+import { registerAudioBridge } from "../audio";
 import { registerSceneBridge } from "../scene";
 import { registerScreenDocBridge } from "../screen-doc";
 import { registerScreensBridge } from "../screens";
@@ -68,6 +69,7 @@ function anything(): any {
 const BRIDGES: Record<string, (host: ToolHost) => unknown> = {
   registerAgentChatBridge: (h) => registerAgentChatBridge(h, { adapter: anything() } as never),
   registerArtboardBridge: (h) => registerArtboardBridge(h, { adapter: anything() } as never),
+  registerAudioBridge: (h) => registerAudioBridge(h, { adapter: anything() } as never),
   registerCatalogBridge: (h) => registerCatalogBridge(h, { adapter: anything() } as never),
   registerChartsBridge: (h) => registerChartsBridge(h, { adapter: anything() } as never),
   registerCmsBridge: (h) => registerCmsBridge(h, { adapter: anything() } as never),

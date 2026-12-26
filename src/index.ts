@@ -197,6 +197,20 @@ export {
   type PasskeySurfaceState,
   type PasskeyProposal,
 } from "./bridges/passkeys";
+// Reads measured audio signals. No tool starts a capture or turns on sharing.
+export {
+  registerAudioBridge,
+  AUDIO_BRIDGE_TOOLS,
+  AUDIO_FORBIDDEN_TOOL_NAME,
+  type AudioBridge,
+  type AudioBridgeAdapter,
+  type AudioBridgeOptions,
+  type AudioGraphResultLike,
+  type AudioInputLike,
+  type AudioModulatorLike,
+  type AudioStateLike,
+  type PendingAudioGraph,
+} from "./bridges/audio";
 // An agent joins a co-work session as an ordinary participant, under the same
 // policy and control mode as a person. Closed tool list; see ./bridges/cowork.
 export { registerCoworkBridge, COWORK_BRIDGE_TOOLS, type CoworkBridgeOptions } from "./bridges/cowork";

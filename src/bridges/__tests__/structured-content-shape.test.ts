@@ -24,6 +24,7 @@ import { registerGridBridge } from "../grid";
 import { registerMapBridge } from "../map";
 import { registerNavigationBridge } from "../navigation";
 import { registerPasskeyBridge } from "../passkeys";
+import { registerAudioBridge } from "../audio";
 import { registerSceneBridge } from "../scene";
 import { registerScreenDocBridge } from "../screen-doc";
 import { registerScreensBridge } from "../screens";
@@ -105,6 +106,7 @@ const BRIDGES: Record<string, (host: ToolHost) => unknown> = {
   registerGridBridge: (h) => registerGridBridge(h, { adapter: rows() } as never),
   registerMapBridge: (h) => registerMapBridge(h, { adapter: rows() } as never),
   registerNavigationBridge: (h) => registerNavigationBridge(h, { adapter: rows() } as never),
+  registerAudioBridge: (h) => registerAudioBridge(h, { adapter: rows() } as never),
   registerPasskeyBridge: (h) => registerPasskeyBridge(h, { adapter: rows() } as never),
   registerSceneBridge: (h) => registerSceneBridge(h, { adapter: rows() } as never),
   registerScreenDocBridge: (h) => registerScreenDocBridge(h, { adapter: rows() } as never),
