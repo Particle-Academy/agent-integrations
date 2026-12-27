@@ -11,9 +11,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.73.0] - 2026-12-26
+
 ### Changed
 
 - **BREAKING:** relay clients use Bearer headers and fetch-based browser streams. **Update the relay first.** Hosts running their own relay must read `Authorization: Bearer <token>` on every session route and allow that header through their CORS policy. The header-capable `fancy-cf-relay` is now a regular dependency (`>=0.5.0 <2.0`), and stale copies are refused before making requests. A new client needs an updated relay unless the app explicitly sets `allowQueryFallback: true`. That option defaults off; only a 401 without a Bearer challenge can trigger the single legacy negotiation. A Bearer challenge or prior header acceptance at the origin prevents downgrade, including reconnects. One warning explains that servers and proxies may log query addresses. An older relay's cross-origin preflight may still block the browser, where fallback cannot help.
+
+- A page that goes away while sharing (`useCoBrowseSession`, `SharedWhiteboard`) now also ends the session at the relay, so its token stops working at once. Nothing to do.
 
 ### Added
 
