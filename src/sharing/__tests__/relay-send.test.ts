@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RelaySendError, SseRelayTransport, type RelayState, type SseRelayOptions } from "../index";
 import { MicroMcpServer } from "../../mcp/server";
 import type { JsonRpcMessage } from "../../mcp/types";
-import { peerPost, type PeerPostOptions } from "./peer-post";
+import { peerPost, peerUnregister, type PeerPostOptions } from "./peer-post";
 
 /**
  * What happens to a frame the relay does not accept.
@@ -20,6 +20,7 @@ vi.mock("@particle-academy/fancy-cf-relay", () => ({
     let stream: FakeEventSource;
     return {
       postFrame: peerPost(options),
+      unregister: peerUnregister(options),
       start: async () => {
         stream = new FakeEventSource();
         stream.addEventListener("open", () => options.onOpen());

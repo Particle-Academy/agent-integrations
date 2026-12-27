@@ -1,14 +1,15 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SseRelayTransport } from "../sse-relay";
-import { peerPost, type PeerPostOptions } from "./peer-post";
+import { peerPost, peerUnregister, type PeerPostOptions } from "./peer-post";
 
-const peer = vi.hoisted(() => ({ supports: true, hasPost: true, posts: [] as string[], options: undefined as Record<string, unknown> | undefined }));
+const peer = vi.hoisted(() => ({ supports: true, hasPost: true, hasUnregister: true, posts: [] as string[], options: undefined as Record<string, unknown> | undefined }));
 vi.mock("@particle-academy/fancy-cf-relay", () => ({
   get supportsHeaderTokens() { return peer.supports; },
   createRelayChannel: (options: Record<string, unknown>) => {
     peer.options = options;
     return {
       start: async () => {}, stop: () => {},
+      ...(peer.hasUnregister ? { unregister: peerUnregister(options as unknown as PeerPostOptions) } : {}),
       ...(peer.hasPost ? { postFrame: (body: string, signal?: AbortSignal) => {
         peer.posts.push(body); return peerPost(options as unknown as PeerPostOptions)(body, signal);
       } } : {}),
@@ -16,7 +17,7 @@ vi.mock("@particle-academy/fancy-cf-relay", () => ({
   },
 }));
 const TOKEN = "made-up-browser-header-token";
-beforeEach(() => { peer.supports = true; peer.hasPost = true; peer.posts = []; peer.options = undefined; });
+beforeEach(() => { peer.supports = true; peer.hasPost = true; peer.hasUnregister = true; peer.posts = []; peer.options = undefined; });
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe("browser relay header contract", () => {
@@ -61,6 +62,20 @@ describe("browser relay header contract", () => {
     });
     transport.start();
     await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0].message).not.toContain(TOKEN);
+    transport.close();
+  });
+
+  it("refuses a stale peer that cannot share session teardown authentication", async () => {
+    peer.hasUnregister = false;
+    const errors: Error[] = [];
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const transport = new SseRelayTransport({ baseUrl: "/relay", sessionId: "header-session", token: TOKEN,
+      onReceiveError: (error) => errors.push(error),
+    });
+    transport.start();
+    await vi.waitFor(() => expect(errors).toHaveLength(1));
+    expect(errors[0].message).toContain(">=0.5.0");
     expect(errors[0].message).not.toContain(TOKEN);
     transport.close();
   });

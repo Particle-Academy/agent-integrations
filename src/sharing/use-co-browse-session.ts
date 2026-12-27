@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MicroMcpServer } from "../mcp/server";
 import { attachInProcess } from "../mcp/transports";
-import { attachSseRelay, type RelayState, type SseRelayTransport } from "./sse-relay";
+import { attachSseRelay, SseRelayTransport, type RelayState, type SseRelayOptions } from "./sse-relay";
 import type { RelaySendError } from "./frame-sender";
 import { createSessionDescriptor, type SessionDescriptor } from "./token";
 import { emitActivity } from "../presence/registry";
@@ -38,6 +38,10 @@ export type UseCoBrowseSessionOptions = {
   activityFilter?: (event: AgentActivityEvent) => boolean;
   /** Relay base path. Default "/agent-relay" (the generic frame broker). */
   relayBaseUrl?: string;
+  /** Explicit compatibility with an old query-only relay; default false. */
+  allowQueryFallback?: boolean;
+  /** One credential-free warning when legacy compatibility uses request addresses. */
+  onWarning?: (message: string) => void;
   /** A frame meant for the agent was given up. See `SseRelayOptions.onError`. */
   onRelayError?: (error: RelaySendError) => void;
   /** MCP server info advertised to the agent. */
@@ -77,6 +81,8 @@ export type CoBrowseSession = {
   contributeBridges: (contribute: BridgeContribution) => () => void;
   session: SessionDescriptor | null;
   relayState: RelayState;
+  /** Safe receive/send failure text for the host's status UI; cleared on a new share or stop. */
+  relayError?: string | null;
   /**
    * True once at least one remote agent is actually attached to the session.
    *
@@ -129,6 +135,7 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
 
   const [session, setSession] = useState<SessionDescriptor | null>(null);
   const [relayState, setRelayState] = useState<RelayState>("idle");
+  const [relayError, setRelayError] = useState<string | null>(null);
   const [agentCount, setAgentCount] = useState(0);
 
   // Build the server + bridges once. The adapter is captured here, so it must
@@ -153,7 +160,9 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
     return () => {
       if (startingRef.current) startingRef.current.wanted = false;
       startingRef.current = null;
-      relayRef.current?.close();
+      const relay = relayRef.current;
+      relay?.close();
+      if (relay) void relay.unregister(cleanupHeaders());
       relayRef.current = null;
       contributionsRef.current.unbind();
       disposeBridge.current?.();
@@ -163,14 +172,14 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const unregister = (descriptor: SessionDescriptor) => {
-    const csrf = options.csrfToken?.() ?? "";
-    void fetch(`${relayBaseUrl}/${descriptor.id}/unregister`, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-csrf-token": csrf, authorization: `Bearer ${descriptor.token}` },
-      redirect: "manual",
-    }).catch(() => {});
-  };
+  const cleanupHeaders = () => ({ "x-csrf-token": options.csrfToken?.() ?? "" });
+  const relayOptions = (descriptor: SessionDescriptor): SseRelayOptions => ({
+    baseUrl: relayBaseUrl, sessionId: descriptor.id, token: descriptor.token,
+    agent: options.agent, activityFilter: options.activityFilter,
+    allowQueryFallback: options.allowQueryFallback, onWarning: options.onWarning,
+    onReceiveError: (error) => setRelayError(error.message),
+    onError: (error) => { setRelayError(error.message); options.onRelayError?.(error); },
+  });
 
   const startShare = useCallback((): Promise<void> => {
     const server = serverRef.current;
@@ -178,6 +187,7 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
     if (startingRef.current) return startingRef.current.done;
 
     const attempt = { wanted: true, done: Promise.resolve() };
+    setRelayError(null);
     startingRef.current = attempt;
     const run = async () => {
       const descriptor = createSessionDescriptor();
@@ -192,22 +202,20 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
       }
       if (!attempt.wanted) {
         // Stopped or unmounted meanwhile. The relay knows the session; end it there too.
-        unregister(descriptor);
+        const relay = new SseRelayTransport(relayOptions(descriptor));
+        relay.close();
+        void relay.unregister(cleanupHeaders());
         return;
       }
       // Pass the session's agent identity down so the relay stamps its own
       // connect/disconnect events with it, and so a host that runs a SECOND
       // session (the agent playground alongside site co-browse) has something to
       // scope on. Without an `agent` this behaves exactly as before.
-      const relay = attachSseRelay(server, {
-        baseUrl: relayBaseUrl,
-        sessionId: descriptor.id,
-        token: descriptor.token,
-        agent: options.agent,
-        activityFilter: options.activityFilter,
-        onError: options.onRelayError,
+      const relay = attachSseRelay(server, relayOptions(descriptor));
+      relay.onStateChange((state) => {
+        setRelayState(state);
+        if (state === "open") setRelayError(null);
       });
-      relay.onStateChange(setRelayState);
       relay.onPeersChange(setAgentCount);
       relayRef.current = relay;
       sessionRef.current = descriptor;
@@ -223,14 +231,15 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
   const stopShare = useCallback(() => {
     if (startingRef.current) startingRef.current.wanted = false;
     startingRef.current = null;
-    const current = sessionRef.current;
     sessionRef.current = null;
-    relayRef.current?.close();
+    const relay = relayRef.current;
+    relay?.close();
     relayRef.current = null;
     setRelayState("idle");
+    setRelayError(null);
     setAgentCount(0);
     setSession(null);
-    if (current) unregister(current);
+    if (relay) void relay.unregister(cleanupHeaders());
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [relayBaseUrl, options]);
 
@@ -266,6 +275,7 @@ export function useCoBrowseSession(options: UseCoBrowseSessionOptions): CoBrowse
     contributeBridges,
     session,
     relayState,
+    relayError,
     agentConnected: agentCount > 0,
     agentCount,
     startShare,

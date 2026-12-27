@@ -36,6 +36,9 @@ try {
   const relayEntry = fromAgent.resolve("@particle-academy/fancy-cf-relay");
   const relay = await import(pathToFileURL(relayEntry).href);
   assert.equal(relay.supportsHeaderTokens, true, "the clean consumer must receive the header-capable dependency");
+  const cleanupProbe = relay.createRelayChannel({ baseUrl: "https://example.test/relay", session: "probe", token: "invented-probe", onFrame() {} });
+  assert.equal(typeof cleanupProbe.unregister, "function", "the clean consumer must receive the shared teardown API");
+  cleanupProbe.stop();
   const { SseRelayTransport } = await import(pathToFileURL(app.resolve("@particle-academy/agent-integrations/sharing")).href);
   const token = "made-up-packed-consumer-token";
   const requests = [];
@@ -45,6 +48,11 @@ try {
     requests.push({ address: request.url, authorization: request.headers.authorization });
     assert(!request.url.includes("token="));
     assert.equal(request.headers.authorization, `Bearer ${token}`);
+    if (request.url.endsWith("/unregister")) {
+      assert.equal(request.headers["x-csrf-token"], "invented-csrf");
+      response.writeHead(200, { "content-type": "application/json" }).end("{}");
+      return;
+    }
     if (request.method === "POST") {
       let body = "";
       for await (const chunk of request) body += chunk;
@@ -77,7 +85,11 @@ try {
   })]);
   assert.equal(errors.length, 0);
   assert(requests.some((request) => request.address.endsWith("/outbox")));
-  console.log(JSON.stringify({ onlyDependency: "@particle-academy/agent-integrations", headerCapableRelay: true, received: true, posted: true }));
+  transport.close();
+  await transport.unregister({ "x-csrf-token": "invented-csrf", authorization: "Bearer ignored" });
+  await transport.unregister();
+  assert.equal(requests.filter((request) => request.address.endsWith("/unregister")).length, 1);
+  console.log(JSON.stringify({ onlyDependency: "@particle-academy/agent-integrations", headerCapableRelay: true, received: true, posted: true, unregistered: true }));
 } finally {
   clearTimeout(timer);
   transport?.close();

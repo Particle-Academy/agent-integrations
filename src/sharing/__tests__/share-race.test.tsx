@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, cleanup, render } from "../../test-dom";
 import { SharedWhiteboard } from "../../components/SharedWhiteboard/SharedWhiteboard";
 import { useCoBrowseSession, type CoBrowseSession } from "../use-co-browse-session";
-import { peerPost, type PeerPostOptions } from "./peer-post";
+import { peerPost, peerUnregister, type PeerPostOptions } from "./peer-post";
 
 /**
  * Sharing starts with a request to the relay. Until it is answered there is nothing to
@@ -15,7 +15,7 @@ vi.mock("@particle-academy/fancy-cf-relay", () => ({
   supportsHeaderTokens: true,
   createRelayChannel: (options: PeerPostOptions) => {
     let stream: FakeEventSource;
-    return { start: async () => { stream = new FakeEventSource(); }, stop: () => stream?.close(), postFrame: peerPost(options) };
+    return { start: async () => { stream = new FakeEventSource(); }, stop: () => stream?.close(), postFrame: peerPost(options), unregister: peerUnregister(options) };
   },
 }));
 

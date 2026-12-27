@@ -103,7 +103,7 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
   subscriber only. To log frames, use `transport.onFrame(listener)`, not a second
   `/events` stream.
 - **Header transport:** `SseRelayTransport` uses the installed `fancy-cf-relay`
-  dependency (`>=0.4.0 <2.0`) and refuses stale copies before any request. Update
+  dependency (`>=0.5.0 <2.0`) and refuses stale copies before any request. Update
   the relay first; custom relay hosts must read Authorization on every session
   route. New clients use Bearer headers and fetch SSE. Explicit
   `allowQueryFallback: true` enables an old query-only relay, with one warning
@@ -111,6 +111,11 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
   challenge or prior header acceptance at that origin (including reconnects),
   and cannot bypass an old cross-origin preflight. The Node relay keeps query support for
   older clients unless `allowQueryTokens: false` is set.
+- **High-level sharing:** `useCoBrowseSession` and `SharedWhiteboard` expose
+  `allowQueryFallback` and `onWarning` too. The hook returns safe `relayError`
+  text shown by CoBrowsePresence; the board logs receive errors. Stop/unmount
+  unregister through the same channel, including late registration cleanup,
+  without reopening a stream or silently enabling query credentials.
 - Full host obligations: the README's "Security / host obligations" section.
 
 ## When you build with this kit

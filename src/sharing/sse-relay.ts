@@ -55,6 +55,8 @@ export type SseRelayOptions = RelaySendLimits & {
   allowQueryFallback?: boolean;
   /** One credential-free warning if legacy compatibility puts the token in request addresses. */
   onWarning?: (message: string) => void;
+  /** Best-effort unregister deadline in ms, default 5000; 0 disables it. */
+  unregisterTimeoutMs?: number;
   /** Override fetch (testing / non-browser). Defaults to global fetch. */
   fetch?: typeof fetch;
   /** A receive channel or its header-capable peer could not be used. No credentials or addresses are included. */
@@ -70,6 +72,8 @@ export type SseRelayOptions = RelaySendLimits & {
 export class SseRelayTransport implements Transport {
   private server?: MicroMcpServer;
   private channel?: RelayChannelHandle;
+  private creatingChannel?: Promise<RelayChannelHandle | undefined>;
+  private unregistering?: Promise<void>;
   /** `start()` has been called. It is set at once: connecting takes a while. */
   private started = false;
   /** `close()` has been called. Nothing goes in or out any more. */
@@ -130,6 +134,24 @@ export class SseRelayTransport implements Transport {
   }
 
   private async openReceiveLeg(): Promise<void> {
+    try {
+      const channel = await (this.creatingChannel ??= this.createChannel());
+      if (!channel || this.disposed) return;
+      try { await channel.start(); }
+      finally { if (this.disposed) channel.stop(); }
+    } catch (cause) {
+      this.channel?.stop();
+      if (this.disposed) return;
+      const error = cause instanceof Error && cause.message.startsWith("relay requires header-capable")
+        ? cause : new Error("relay header receive channel could not be opened");
+      console.error("[relay] " + error.message);
+      this.setState("error");
+      this.opts.onReceiveError?.(error);
+    }
+  }
+
+  /** Create control state without opening receive work, also for late registration cleanup. */
+  private async createChannel(cleanup = false): Promise<RelayChannelHandle | undefined> {
     let capable = false;
     try {
       // Prefer @particle-academy/fancy-cf-relay's adaptive channel (auto SSE↔
@@ -138,7 +160,7 @@ export class SseRelayTransport implements Transport {
       // The header capability is checked before calling an older peer, whose
       // receive URL would otherwise carry the token in its query.
       const peer = await import("@particle-academy/fancy-cf-relay");
-      if (this.disposed) return;
+      if (this.disposed && !cleanup) return;
       if (!("supportsHeaderTokens" in peer) || peer.supportsHeaderTokens !== true) {
         throw new Error("header-capable peer required");
       }
@@ -150,17 +172,18 @@ export class SseRelayTransport implements Transport {
         tokenTransport: "header" as const,
         allowQueryFallback: this.opts.allowQueryFallback === true,
         onWarning: this.opts.onWarning,
+        unregisterTimeoutMs: this.opts.unregisterTimeoutMs,
         transport: "auto" as const,
         receiveDirection: "inbound" as const,
         sendPath: "outbox" as const,
         onFrame: (raw: string) => {
-          if (this.channel === channel) void this.handleInbound(raw);
+          if (!this.disposed && this.channel === channel) void this.handleInbound(raw);
         },
         onOpen: () => {
-          if (this.channel === channel) this.markOpen();
+          if (!this.disposed && this.channel === channel) this.markOpen();
         },
         onError: (error: unknown) => {
-          if (this.channel === channel) {
+          if (!this.disposed && this.channel === channel) {
             this.setState("error");
             this.opts.onReceiveError?.(error instanceof Error ? error : new Error("relay receive channel failed"));
           }
@@ -168,23 +191,28 @@ export class SseRelayTransport implements Transport {
         fetchImpl: this.opts.fetch,
       };
       const channel: RelayChannelHandle = peer.createRelayChannel(settings);
-      if (typeof channel.postFrame !== "function") { capable = false; throw new Error("stale relay posting API"); }
-      this.channel = channel;
-      try {
-        await channel.start();
-      } finally {
-        // Closed while it was starting: it may have opened after `stop()` was called.
-        if (this.channel !== channel) channel.stop();
+      if (typeof channel.postFrame !== "function" || typeof channel.unregister !== "function") {
+        channel.stop();
+        capable = false;
+        throw new Error("stale relay control API");
       }
+      this.channel = channel;
+      if (this.disposed) channel.stop();
+      return channel;
     } catch {
-      this.channel?.stop();
-      this.channel = undefined;
-      if (this.disposed) return;
-      const error = new Error(capable ? "relay header receive channel could not be opened" : "relay requires header-capable fancy-cf-relay >=0.4.0; update the stale installed copy");
-      console.error("[relay] " + error.message);
-      this.setState("error");
-      this.opts.onReceiveError?.(error);
+      throw new Error(capable ? "relay header receive channel could not be opened" : "relay requires header-capable fancy-cf-relay >=0.5.0; update the stale installed copy");
     }
+  }
+
+  /** Explicit best-effort session teardown; reuses receive/send authentication after close(). */
+  unregister(headers?: HeadersInit): Promise<void> {
+    return this.unregistering ??= (async () => {
+      try {
+        const channel = this.channel ?? await this.creatingChannel
+          ?? await (this.creatingChannel = this.createChannel(true));
+        await channel?.unregister(headers);
+      } catch { /* A missing relay or peer cannot break app teardown. */ }
+    })();
   }
 
   /** Mark the channel live + flush any queued outbound frames. */
@@ -218,7 +246,6 @@ export class SseRelayTransport implements Transport {
     this.sendQueue.length = 0;
     this.sender.close();
     const channel = this.channel;
-    this.channel = undefined;
     channel?.stop();
     // Calls close() back, which has nothing left to do.
     this.server?.detach(this);

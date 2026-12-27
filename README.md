@@ -22,7 +22,7 @@ npm install @particle-academy/agent-integrations
 ```
 
 The header-capable `fancy-cf-relay` channel is installed as a regular dependency
-(`>=0.4.0 <2.0`); a stale manual copy is still refused. **Update the relay server
+(`>=0.5.0 <2.0`); a stale manual copy is still refused. **Update the relay server
 first.** A host running its own relay must read `Authorization: Bearer <token>` on
 every session route and permit the header in its existing CORS policy.
 
@@ -36,6 +36,16 @@ and proxies may log it; `onWarning(message)` can surface it in the app. Messages
 contain no credential or full request address. An older relay's cross-origin CORS
 preflight may block the browser before it can see a 401; query fallback cannot
 help there. Network errors and redirects do not enable fallback.
+
+`useCoBrowseSession` and `<SharedWhiteboard>` expose the same `allowQueryFallback`
+and `onWarning` options; fallback is off unless explicitly enabled. The hook's
+`relayError` and `<CoBrowsePresence>` show receive refusal text; the whiteboard
+uses its activity error log. Their stop and unmount paths unregister through the
+same channel, retaining its authentication decision and CSRF headers without
+reopening receive work. Even late registration cleanup needs the explicit option
+to use a legacy query-only relay. Low-level hosts can call
+`transport.unregister(headers?)` after `transport.close()`; it is best-effort and
+idempotent.
 
 ```ts
 import "@particle-academy/agent-integrations/styles.css";

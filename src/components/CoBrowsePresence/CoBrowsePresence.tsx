@@ -46,6 +46,7 @@ export function CoBrowsePresence({ session, connectUrl, shareBaseUrl, className 
         <button type="button" onClick={() => void session.startShare()} data-co-browse-start>
           Let an agent drive
         </button>
+        {session.relayError && <p role="alert">{session.relayError}</p>}
       </div>
     );
   }
@@ -72,6 +73,8 @@ export function CoBrowsePresence({ session, connectUrl, shareBaseUrl, className 
         activity={activity}
         shareBaseUrl={shareBaseUrl}
       />
+
+      {session.relayError && <p role="alert">{session.relayError}</p>}
 
       {connectUrl && <ConnectorButtons serverName="Fancy UI co-browse" mcpUrl={connectUrl} />}
     </div>

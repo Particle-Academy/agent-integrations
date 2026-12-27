@@ -14,7 +14,7 @@ import {
 } from "@particle-academy/fancy-whiteboard";
 import { MicroMcpServer, type Transport } from "../../mcp/server";
 import { attachInProcess, type InProcessTransport } from "../../mcp/transports/in-process";
-import { attachSseRelay, type RelayState, type SseRelayTransport } from "../../sharing/sse-relay";
+import { attachSseRelay, SseRelayTransport, type RelayState, type SseRelayOptions } from "../../sharing/sse-relay";
 import { createSessionDescriptor, type SessionDescriptor } from "../../sharing/token";
 import { registerWhiteboardBridge } from "../../bridges/whiteboard";
 import type { Bridge } from "../../bridges/types";
@@ -40,6 +40,10 @@ export type SharedWhiteboardProps = {
    * still works locally with the in-process MCP server.
    */
   shareBaseUrl?: string | null;
+  /** Explicit compatibility with an old query-only relay; default false. */
+  allowQueryFallback?: boolean;
+  /** One credential-free warning when legacy compatibility uses request addresses. */
+  onWarning?: (message: string) => void;
 
   /**
    * Optional callback to register a new session token with the host's
@@ -86,6 +90,8 @@ export function SharedWhiteboard({
   initialViewport = { x: 0, y: 0, zoom: 1 },
   agent = DEFAULT_AGENT,
   shareBaseUrl = "/agent-relay",
+  allowQueryFallback = false,
+  onWarning,
   onRegisterSession,
   showAgentPanel = true,
   showShareControls = true,
@@ -153,7 +159,11 @@ export function SharedWhiteboard({
       off();
       if (startingRef.current) startingRef.current.wanted = false;
       startingRef.current = null;
-      sseRef.current?.close();
+      stopLogRef.current?.();
+      stopLogRef.current = null;
+      const relay = sseRef.current;
+      relay?.close();
+      if (relay) void relay.unregister(cleanupHeaders());
       sseRef.current = null;
       bridgeRef.current?.dispose();
       bridgeRef.current = null;
@@ -177,6 +187,16 @@ export function SharedWhiteboard({
   const [session, setSession] = useState<SessionDescriptor | null>(null);
   const [relayState, setRelayState] = useState<RelayState>("idle");
   const stopLogRef = useRef<(() => void) | null>(null);
+  const cleanupHeaders = () => ({
+    "x-csrf-token": (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement | null)?.content ?? "",
+    accept: "application/json",
+  });
+  const relayOptions = (desc: SessionDescriptor): SseRelayOptions => ({
+    baseUrl: shareBaseUrl!, sessionId: desc.id, token: desc.token,
+    allowQueryFallback, onWarning,
+    onReceiveError: (error) => log({ kind: "error", source: "share", text: error.message }),
+    onError: (error) => log({ kind: "error", source: "share", text: error.message }),
+  });
 
   const startShare = async () => {
     if (session || sseRef.current || startingRef.current || !serverRef.current || !shareBaseUrl) return;
@@ -201,15 +221,14 @@ export function SharedWhiteboard({
       if (attempt.wanted) log({ kind: "error", source: "share", text: e instanceof Error ? e.message : String(e) });
       return;
     }
-    if (!attempt.wanted) return void unregister(desc);
+    if (!attempt.wanted) {
+      const relay = new SseRelayTransport(relayOptions(desc));
+      relay.close();
+      return void relay.unregister(cleanupHeaders());
+    }
     startingRef.current = null;
 
-    const relay = attachSseRelay(serverRef.current, {
-      baseUrl: shareBaseUrl,
-      sessionId: desc.id,
-      token: desc.token,
-      onError: (error) => log({ kind: "error", source: "share", text: error.message }),
-    });
+    const relay = attachSseRelay(serverRef.current, relayOptions(desc));
     sseRef.current = relay;
     relay.onStateChange(setRelayState);
 
@@ -251,26 +270,16 @@ export function SharedWhiteboard({
     log({ kind: "info", source: "share", text: `Sharing started · session ${desc.id}` });
   };
 
-  const unregister = async (desc: SessionDescriptor) => {
-    if (!shareBaseUrl) return;
-    const csrf = (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement | null)?.content ?? "";
-    await fetch(`${shareBaseUrl}/${desc.id}/unregister`, {
-      method: "POST",
-      headers: { "x-csrf-token": csrf, accept: "application/json", authorization: `Bearer ${desc.token}` },
-      redirect: "manual",
-    }).catch(() => {});
-  };
-
   const stopShare = async () => {
     if (!session) return;
-    const desc = session;
     setSession(null);
     stopLogRef.current?.();
     stopLogRef.current = null;
-    sseRef.current?.close();
+    const relay = sseRef.current;
+    relay?.close();
     sseRef.current = null;
     setRelayState("closed");
-    await unregister(desc);
+    await relay?.unregister(cleanupHeaders());
     log({ kind: "info", source: "share", text: "Sharing stopped." });
   };
 

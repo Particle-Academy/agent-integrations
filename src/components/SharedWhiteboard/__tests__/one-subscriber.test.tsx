@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { act, cleanup, render } from "../../../test-dom";
 import { SharedWhiteboard } from "../SharedWhiteboard";
-import { peerPost, type PeerPostOptions } from "../../../sharing/__tests__/peer-post";
+import { peerPost, peerUnregister, type PeerPostOptions } from "../../../sharing/__tests__/peer-post";
 
 /**
  * The board subscribed to its session twice: once to run the agent's calls, once to
@@ -16,6 +16,7 @@ vi.mock("@particle-academy/fancy-cf-relay", () => ({
     let stream: FakeEventSource;
     return {
       postFrame: peerPost(options),
+      unregister: peerUnregister(options),
       start: async () => {
         stream = new FakeEventSource(options.baseUrl);
         stream.addEventListener("open", () => options.onOpen());
