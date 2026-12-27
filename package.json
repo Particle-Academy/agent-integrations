@@ -503,6 +503,7 @@
     "pretest": "npm run build",
     "test": "vitest run",
     "test:watch": "vitest",
+    "test:packed-relay": "node scripts/test-relay-packed-install.mjs",
     "clean": "rm -rf dist",
     "prepublishOnly": "tsup"
   },
@@ -518,7 +519,6 @@
   "peerDependencies": {
     "@particle-academy/fancy-artboard": ">=0.1.0",
     "@particle-academy/fancy-catalog": ">=0.1.0",
-    "@particle-academy/fancy-cf-relay": ">=0.1",
     "@particle-academy/fancy-echarts": ">=5.0.0",
     "@particle-academy/fancy-features": ">=0.1.0",
     "@particle-academy/fancy-flow": ">=0.18.0",
@@ -554,9 +554,6 @@
     "@particle-academy/fancy-slides": {
       "optional": true
     },
-    "@particle-academy/fancy-cf-relay": {
-      "optional": true
-    },
     "react": {
       "optional": true
     },
@@ -569,7 +566,6 @@
   },
   "devDependencies": {
     "@particle-academy/fancy-catalog": "^0.1.0",
-    "@particle-academy/fancy-cf-relay": "^0.1.0",
     "@particle-academy/fancy-cms-ui": "^0.5.1",
     "@particle-academy/fancy-echarts": "^5.0.0",
     "@particle-academy/fancy-features": "^0.1.0",
@@ -602,6 +598,7 @@
     "**/*.css"
   ],
   "dependencies": {
+    "@particle-academy/fancy-cf-relay": ">=0.4.0 <2.0",
     "@particle-academy/fancy-auto-common": ">=0.1 <2.0",
     "@particle-academy/fancy-doc-commons": ">=0.1 <2.0"
   },

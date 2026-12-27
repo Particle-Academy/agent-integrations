@@ -13,12 +13,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **BREAKING, unreleased transport work:** relay clients use Bearer headers and fetch-based browser streams. `SseRelayTransport` requires a header-capable `fancy-cf-relay` peer and reports older or missing peers before making requests. Automatic fallback to query credentials is not included; a new client cannot authenticate to an older query-only relay. Upgrade the relay and peer together before using this transport.
+- **BREAKING, unreleased transport work:** relay clients use Bearer headers and fetch-based browser streams. **Update the relay first.** Hosts running their own relay must read `Authorization: Bearer <token>` on every session route and allow that header through their CORS policy. The header-capable `fancy-cf-relay` is now a regular dependency (`>=0.4.0 <2.0`), and stale copies are refused before making requests. A new client needs an updated relay unless the app explicitly sets `allowQueryFallback: true`. That option defaults off; only a 401 without a Bearer challenge can trigger the single legacy negotiation. A Bearer challenge or prior header acceptance at the origin prevents downgrade, including reconnects. One warning explains that servers and proxies may log query addresses. An older relay's cross-origin preflight may still block the browser, where fallback cannot help.
 
 ### Added
 
 - The Node relay accepts Bearer headers on all session routes, refuses empty, repeated or conflicting credentials, and exposes its Bearer 401 challenge through the existing CORS policy. Legacy query clients remain enabled by default; `allowQueryTokens: false` or `--allow-query-tokens false` refuses query credentials.
 - Browser posts, session teardown and terminal recipes carry credentials in headers. Receive and network diagnostics omit credentials and request addresses.
+- Receive and send share the channel's `postFrame` authentication state while retaining this package's queue, retry and error metadata. Host onFrame listener errors are logged with their original error for debugging.
 
 ## [0.72.0] - 2026-12-26
 

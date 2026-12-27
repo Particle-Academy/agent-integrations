@@ -20,9 +20,9 @@ import { emitActivity, onActivity } from "../presence/registry";
  * The host provides the relay endpoint (any HTTP server). See the demo
  * `WhiteboardShareController` for the reference implementation.
  *
- * The host authenticates the token. A header-capable fancy-cf-relay peer is
- * required for this transport; an older peer fails before any request. There
- * is no automatic query-token fallback.
+ * The host authenticates the token. A header-capable fancy-cf-relay dependency
+ * is required; a stale copy fails before any request. Legacy query fallback
+ * is explicit and shares one decision across receive and send requests.
  */
 export type SseRelayOptions = RelaySendLimits & {
   /**
@@ -51,6 +51,10 @@ export type SseRelayOptions = RelaySendLimits & {
   baseUrl: string;
   sessionId: string;
   token: string;
+  /** Explicit old-relay compatibility; default false. Never overrides a Bearer challenge or prior header acceptance. */
+  allowQueryFallback?: boolean;
+  /** One credential-free warning if legacy compatibility puts the token in request addresses. */
+  onWarning?: (message: string) => void;
   /** Override fetch (testing / non-browser). Defaults to global fetch. */
   fetch?: typeof fetch;
   /** A receive channel or its header-capable peer could not be used. No credentials or addresses are included. */
@@ -91,16 +95,10 @@ export class SseRelayTransport implements Transport {
     this.expectedToken = options.token;
     this.sender = new FrameSender({
       post: async (body, signal) => {
-        try { return await (this.opts.fetch ?? fetch)(
-          `${this.opts.baseUrl}/${encodeURIComponent(this.opts.sessionId)}/outbox`,
-          {
-            method: "POST",
-            headers: { "content-type": "application/json", "accept": "application/json", authorization: `Bearer ${this.opts.token}` },
-            redirect: "manual",
-            body,
-            signal,
-          },
-        ); } catch { throw new Error("relay send request failed"); }
+        try {
+          if (!this.channel) throw new Error("relay channel unavailable");
+          return await this.channel.postFrame(body, signal);
+        } catch { throw new Error("relay send request failed"); }
       },
       onSent: () => {
         if (this.sendFailed) this.setState("open");
@@ -136,7 +134,7 @@ export class SseRelayTransport implements Transport {
     try {
       // Prefer @particle-academy/fancy-cf-relay's adaptive channel (auto SSE↔
       // long-poll with Cloudflare detection) so the receive leg survives a
-      // Cloudflare HTTP/3 (QUIC) edge that resets long-lived SSE streams. It's an
+      // Cloudflare HTTP/3 (QUIC) edge that resets long-lived SSE streams.
       // The header capability is checked before calling an older peer, whose
       // receive URL would otherwise carry the token in its query.
       const peer = await import("@particle-academy/fancy-cf-relay");
@@ -150,6 +148,8 @@ export class SseRelayTransport implements Transport {
         session: this.opts.sessionId,
         token: this.opts.token,
         tokenTransport: "header" as const,
+        allowQueryFallback: this.opts.allowQueryFallback === true,
+        onWarning: this.opts.onWarning,
         transport: "auto" as const,
         receiveDirection: "inbound" as const,
         sendPath: "outbox" as const,
@@ -159,15 +159,16 @@ export class SseRelayTransport implements Transport {
         onOpen: () => {
           if (this.channel === channel) this.markOpen();
         },
-        onError: () => {
+        onError: (error: unknown) => {
           if (this.channel === channel) {
             this.setState("error");
-            this.opts.onReceiveError?.(new Error("relay receive channel failed"));
+            this.opts.onReceiveError?.(error instanceof Error ? error : new Error("relay receive channel failed"));
           }
         },
         fetchImpl: this.opts.fetch,
       };
       const channel: RelayChannelHandle = peer.createRelayChannel(settings);
+      if (typeof channel.postFrame !== "function") { capable = false; throw new Error("stale relay posting API"); }
       this.channel = channel;
       try {
         await channel.start();
@@ -179,7 +180,7 @@ export class SseRelayTransport implements Transport {
       this.channel?.stop();
       this.channel = undefined;
       if (this.disposed) return;
-      const error = new Error(capable ? "relay header receive channel could not be opened" : "relay requires a header-capable fancy-cf-relay peer; automatic query fallback is disabled");
+      const error = new Error(capable ? "relay header receive channel could not be opened" : "relay requires header-capable fancy-cf-relay >=0.4.0; update the stale installed copy");
       console.error("[relay] " + error.message);
       this.setState("error");
       this.opts.onReceiveError?.(error);
@@ -294,6 +295,9 @@ export class SseRelayTransport implements Transport {
   }
 
   private sendError(error: RelaySendError): void {
+    if (error.status === 401) {
+      error.message += ": the token may be wrong or expired, or the relay may be too old. Legacy relays need allowQueryFallback: true; it cannot override a Bearer challenge or prior header acceptance";
+    }
     // Only from `open`: an `error` the receive leg caused is not ours to clear later.
     if (this.state === "open") {
       this.setState("error");
@@ -313,9 +317,9 @@ export class SseRelayTransport implements Transport {
     for (const listener of this.frameListeners) {
       try {
         listener(message);
-      } catch {
+      } catch (error) {
         // A log that breaks must not cost the agent its tool call.
-        console.error("[relay] an onFrame listener threw");
+        console.error("[relay] an onFrame listener threw", error);
       }
       if (this.disposed) return; // the listener closed us
     }

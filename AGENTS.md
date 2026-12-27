@@ -94,18 +94,22 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
   on sharing: `input.setLiveSharing(true)`, from their own click. Never call that for an
   agent or by default. No tool starts a capture or turns on sharing. Pass the modulator that is
   fed from the same `input`, and no other: the bridge decides by that input alone.
-- **Behind Cloudflare**, install `@particle-academy/fancy-cf-relay` so the
-  browser long-polls instead of holding SSE.
+- **Behind Cloudflare**, the regular `@particle-academy/fancy-cf-relay`
+  dependency lets the browser long-poll instead of holding SSE.
 - **A frame to the relay can fail.** Pass `onError` to `attachSseRelay` (`onRelayError`
   to `useCoBrowseSession`). Only a `503 relay_busy` is resent (`sendRetry`); anything
   else may already have been accepted, so do not resend it yourself.
 - **One inbound subscriber per page.** The relay gives the frames it held to the first
   subscriber only. To log frames, use `transport.onFrame(listener)`, not a second
   `/events` stream.
-- **Header transport:** `SseRelayTransport` asks for a header-capable
-  `fancy-cf-relay` peer and refuses older peers before any request. New clients
-  use Bearer headers and fetch SSE; they do not fall back to query credentials.
-  Upgrade the relay and peer together. The Node relay keeps query support for
+- **Header transport:** `SseRelayTransport` uses the installed `fancy-cf-relay`
+  dependency (`>=0.4.0 <2.0`) and refuses stale copies before any request. Update
+  the relay first; custom relay hosts must read Authorization on every session
+  route. New clients use Bearer headers and fetch SSE. Explicit
+  `allowQueryFallback: true` enables an old query-only relay, with one warning
+  about request-address logging. It defaults off, never overrides a Bearer
+  challenge or prior header acceptance at that origin (including reconnects),
+  and cannot bypass an old cross-origin preflight. The Node relay keeps query support for
   older clients unless `allowQueryTokens: false` is set.
 - Full host obligations: the README's "Security / host obligations" section.
 

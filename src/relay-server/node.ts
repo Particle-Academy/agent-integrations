@@ -114,7 +114,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     // file:// pages send `Origin: null`, so that value would admit exactly them.
     if (allow !== null) res.setHeader("access-control-allow-origin", allow);
     res.setHeader("access-control-allow-methods", "GET, POST, OPTIONS");
-    // `authorization` is forward-compat for a header-borne session token.
+    // Browser clients authenticate session requests with this Bearer header.
     res.setHeader("access-control-allow-headers", "content-type, x-csrf-token, accept, authorization");
     // Without this a page on another origin cannot read how long to wait on a 503.
     res.setHeader("access-control-expose-headers", "Retry-After, WWW-Authenticate");

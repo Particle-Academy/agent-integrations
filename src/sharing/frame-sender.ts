@@ -6,8 +6,8 @@
  * network error, a timeout or any other status the frame may have been accepted,
  * and a tool call that runs twice is worse than one that is lost.
  *
- * `fancy-cf-relay` carries the same file (`src/frame-sender.ts`): it is an OPTIONAL
- * peer of this package, so neither can import it from the other. Change both.
+ * The public error and queue accounting stay local to this package.
+ * `fancy-cf-relay` owns authentication negotiation beneath the injected POST.
  */
 
 export interface RelaySendRetryOptions {

@@ -3,6 +3,7 @@ import { attachSseRelay, type RelayState, type SseRelayOptions } from "../sse-re
 import { MicroMcpServer, textResult } from "../../mcp/server";
 import type { JsonRpcMessage } from "../../mcp/types";
 import { emitActivity, onActivity } from "../../presence/registry";
+import { peerPost, type PeerPostOptions } from "./peer-post";
 
 /**
  * A closed relay is closed.
@@ -27,13 +28,13 @@ vi.mock("@particle-academy/fancy-cf-relay", () => ({
   supportsHeaderTokens: true,
   get createRelayChannel() {
     if (!relay.installed) throw new Error("not installed");
-    return (options: { onFrame(raw: string): void; onOpen(): void; onError(): void }) => {
+    return (options: PeerPostOptions & { onFrame(raw: string): void; onOpen(): void; onError(): void }) => {
       if (relay.stream) {
         const stream = new FakeEventSource();
         stream.addEventListener("open", () => options.onOpen());
         stream.addEventListener("error", () => options.onError());
         stream.addEventListener("mcp", (event) => options.onFrame((event as { data: string }).data));
-        return { start: async () => {}, stop: () => stream.close() };
+        return { start: async () => {}, stop: () => stream.close(), postFrame: peerPost(options) };
       }
       let live = false;
       relay.created.push({
@@ -45,6 +46,7 @@ vi.mock("@particle-academy/fancy-cf-relay", () => ({
         },
       });
       return {
+        postFrame: peerPost(options),
         // As the real one: `stop()` has no hold on a start that is still under way.
         start: async () => {
           if (relay.startGate) await relay.startGate;

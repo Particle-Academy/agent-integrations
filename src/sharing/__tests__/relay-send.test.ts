@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RelaySendError, SseRelayTransport, type RelayState, type SseRelayOptions } from "../index";
 import { MicroMcpServer } from "../../mcp/server";
 import type { JsonRpcMessage } from "../../mcp/types";
+import { peerPost, type PeerPostOptions } from "./peer-post";
 
 /**
  * What happens to a frame the relay does not accept.
@@ -15,9 +16,10 @@ import type { JsonRpcMessage } from "../../mcp/types";
 // cannot use a query-token EventSource fallback.
 vi.mock("@particle-academy/fancy-cf-relay", () => ({
   supportsHeaderTokens: true,
-  createRelayChannel: (options: { onOpen(): void; onFrame(raw: string): void; onError(): void }) => {
+  createRelayChannel: (options: PeerPostOptions & { onOpen(): void; onFrame(raw: string): void; onError(): void }) => {
     let stream: FakeEventSource;
     return {
+      postFrame: peerPost(options),
       start: async () => {
         stream = new FakeEventSource();
         stream.addEventListener("open", () => options.onOpen());
@@ -175,14 +177,16 @@ describe("SseRelayTransport.onFrame", () => {
     const r = await open([]);
     r.es.fire("open");
     const seen: unknown[] = [];
+    const listenerError = new Error("a log that breaks");
     const off = r.transport.onFrame((m) => {
       seen.push(m);
-      throw new Error("a log that breaks");
+      throw listenerError;
     });
     r.es.fire("mcp", { jsonrpc: "2.0", id: 1, method: "ping" });
     await vi.advanceTimersByTimeAsync(0);
     expect(seen).toEqual([{ jsonrpc: "2.0", id: 1, method: "ping" }]);
     expect(r.posted).toHaveLength(1); // the server still answered
+    expect(logged).toHaveBeenCalledWith("[relay] an onFrame listener threw", listenerError);
 
     off();
     r.es.fire("mcp", { jsonrpc: "2.0", id: 2, method: "ping" });

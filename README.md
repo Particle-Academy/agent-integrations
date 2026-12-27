@@ -21,6 +21,22 @@ Also ships the **agent UX surface**: a chat-and-tool-log panel, an on-canvas pre
 npm install @particle-academy/agent-integrations
 ```
 
+The header-capable `fancy-cf-relay` channel is installed as a regular dependency
+(`>=0.4.0 <2.0`); a stale manual copy is still refused. **Update the relay server
+first.** A host running its own relay must read `Authorization: Bearer <token>` on
+every session route and permit the header in its existing CORS policy.
+
+`SseRelayTransport` defaults to header-only authentication. An app that must reach
+an older query-only relay can explicitly set `allowQueryFallback: true`. Only a
+401 without a Bearer challenge permits that retry. A Bearer challenge or previous
+header acceptance at the origin prevents downgrade, including reconnects. That
+memory lasts for the channel module's lifetime. Receive and send share the decision.
+One warning explains that the token is now in request addresses, where servers
+and proxies may log it; `onWarning(message)` can surface it in the app. Messages
+contain no credential or full request address. An older relay's cross-origin CORS
+preflight may block the browser before it can see a 401; query fallback cannot
+help there. Network errors and redirects do not enable fallback.
+
 ```ts
 import "@particle-academy/agent-integrations/styles.css";
 ```
@@ -1037,8 +1053,8 @@ to you:
   raw command bytes from broadcast meta, but treat anything you return as
   visible to every holder of the token — don't return secrets.
 - **The relay serves SSE and long-poll.** Behind Cloudflare (whose HTTP/3 edge
-  resets long SSE streams) install `@particle-academy/fancy-cf-relay` so the
-  browser polls; see `docs/relay-server.md`. Pass `--cors` a list of your
+  resets long SSE streams) the included `@particle-academy/fancy-cf-relay`
+  channel polls; see `docs/relay-server.md`. Pass `--cors` a list of your
   sites' origins rather than leaving `*` on a public relay.
 
 ## Status
