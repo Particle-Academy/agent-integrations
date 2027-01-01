@@ -27,6 +27,7 @@ A security patch for the 0.4 line.
   share session tokens only with trusted clients. Pending metadata and unread
   queues have configurable per-session and broker limits. Legacy forwarding,
   duplicate ids and pending calls across reconnect remain supported.
+  A labelled client may send before opening its receive stream.
 - Staging bridges can require human confirmation with `confirmBy: "human"`.
   The maintenance default remains `"agent"`; apps using staging should choose
   human confirmation and call the bridge's host confirmation API themselves.
