@@ -279,8 +279,8 @@ it("bounds wire lookup keys and retained bytes for long ids and labels, while re
   const client = "c".repeat(5000);
   const agent = await poll("sess", "outbound", undefined, client);
   inbox("sess", JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call" }), client);
-  const routing = (broker as unknown as { routing: { byWire: Map<string, unknown>; bytes: number } }).routing;
-  for (const key of routing.byWire.keys()) expect(key.length).toBeLessThan(200);
+  const routing = (broker as unknown as { routing: { sessions: Map<string, { clientIndexes: { wire: Map<string, unknown> } }>; bytes: number } }).routing;
+  for (const key of routing.sessions.get("sess")!.clientIndexes.wire.keys()) expect(key.length).toBeLessThan(200);
   expect(routing.bytes).toBeLessThan(1024 * KB);
   const wire = await forwardedId(broker, "sess", TOKEN);
 

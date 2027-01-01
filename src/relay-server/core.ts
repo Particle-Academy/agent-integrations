@@ -302,9 +302,9 @@ export class RelayBroker {
 
     if (direction === "inbound") {
       if (this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
-      const plan = this.routing.inbound(id, payload, client, client !== undefined || this.anyIdentifiedSubscriber(id));
+      const plan = this.routing.inbound(id, payload, client, this.requireClientLabel || this.anyIdentifiedSubscriber(id), this.requireClientLabel);
       if (!plan.ok) return plan;
-      if (plan.value !== null && !this.fanOut(id, "inbound", plan.value)) return { ok: false, reason: "relay_busy" };
+      if (plan.value !== null && !this.fanOut(id, "inbound", plan.value)) { plan.rollback(); return { ok: false, reason: "relay_busy" }; }
       plan.commit();
       return { ok: true };
     }
@@ -320,7 +320,7 @@ export class RelayBroker {
       const passing = readers.length > 0 && readers.every((sub) => !wokenReaders.has(sub) && (sub.wake !== null || !!sub.poll?.wakers.size));
       const copies = Math.max(1, readers.length);
       if (!passing) {
-        if (!this.ledger.hasRoom(frame, copies, extra)) return { ok: false, reason: "relay_busy" };
+        if (!this.ledger.hasRoom(frame, copies, extra)) { plan.rollback(); return { ok: false, reason: "relay_busy" }; }
       }
       extra += frame.bytes + 256 * copies;
       for (const reader of readers) wokenReaders.add(reader);
@@ -341,7 +341,6 @@ export class RelayBroker {
     if (!auth.ok) return auth;
     const client = label(opts.client);
     if (direction === "outbound" && this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
-    this.routing.noteClient(id, client);
 
     const subscriberId = randomBytes(8).toString("hex");
     const subscriber: LiveSubscriber = {
@@ -426,7 +425,6 @@ data: …`). */
     if (!auth.ok) return auth;
     const client = label(opts.client);
     if (direction === "outbound" && this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
-    this.routing.noteClient(id, client);
 
     const dir = this.getDirSubs(id, direction);
     const requested = opts.subscriber && SUBSCRIBER_ID_PATTERN.test(opts.subscriber) ? opts.subscriber : undefined;
@@ -681,7 +679,6 @@ data: …`). */
     // been dropped must not grow an empty entry back, nor announce to nobody.
     if (!dir || dir.get(sub.id) !== sub) return;
     dir.delete(sub.id);
-    if (sub.direction === "outbound" && ![...dir.values()].some((other) => other.client === sub.client)) this.routing.clear(sessionId, ownerKey(sub.client));
 
     this.handOn(sessionId, sub.direction, sub.queue.takeAll());
     sub.queue.close();
@@ -798,7 +795,7 @@ data: …`). */
 
 export type AcceptResult =
   | { ok: true }
-  | { ok: false; reason: "invalid_token" | "session_gone" | "invalid_frame" | "relay_busy" | "client_label_required" | "pending_request_limit" | "request_id_in_use" | "ambiguous_client" };
+  | { ok: false; reason: "invalid_token" | "session_gone" | "invalid_frame" | "relay_busy" | "client_label_required" | "pending_request_limit" | "ambiguous_client" };
 
 export type PollResult =
   | { ok: false; reason: "invalid_token" | "session_gone" | "client_label_required" | "client_label_mismatch" }

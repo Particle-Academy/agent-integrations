@@ -37,7 +37,9 @@ async function main() {
     allowQueryTokens: config.allowQueryTokens,
     requireClientLabel: config.requireClientLabel,
     maxPendingRequests: config.maxPendingRequests,
+    maxTotalPendingRequests: config.maxTotalPendingRequests,
     maxPendingRequestBytes: config.maxPendingRequestBytes,
+    maxTotalPendingRequestBytes: config.maxTotalPendingRequestBytes,
     pendingRequestTtlMs: config.pendingRequestTtlMs,
     pathPrefix: prefix,
     ttlMs,
@@ -103,11 +105,17 @@ Options:
                       Refuse unlabelled remote clients (REQUIRE_CLIENT_LABEL).
                       Default false. Update clients before enabling it.
   --max-pending-requests <n>
-                      Pending calls across the broker (MAX_PENDING_REQUESTS).
-                      Default 1000; a full table refuses a new call.
+                      Pending calls per session (MAX_PENDING_REQUESTS).
+                      Default 1000; a full scoped table refuses a new call.
+  --max-total-pending-requests <n>
+                      Broker total (MAX_TOTAL_PENDING_REQUESTS). Default 10000.
+                      One session gets at most half the broker total.
   --max-pending-request-bytes <n>
-                      Pending id and token bytes (MAX_PENDING_REQUEST_BYTES).
-                      Default 1_048_576.
+                      Retained metadata per session (MAX_PENDING_REQUEST_BYTES).
+                      Default 1_048_576; UTF-16 text plus accounting overhead.
+  --max-total-pending-request-bytes <n>
+                      Broker total (MAX_TOTAL_PENDING_REQUEST_BYTES).
+                      Default 33_554_432; one session gets at most half.
   --pending-request-ttl-ms <n>
                       Pending lifetime (PENDING_REQUEST_TTL_MS). Default 14_400_000.
   --max-held-frames <n>

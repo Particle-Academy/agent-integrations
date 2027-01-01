@@ -20,7 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   legacy unlabelled clients, enable `requireClientLabel` (default false) after
   updating them. Labels are not authentication; share session tokens only with
   trusted clients. Pending requests have configurable count, byte and lifetime
-  limits, and new requests are refused when the table is full.
+  limits per session and across the broker. Scoped calls are refused before
+  forwarding when full; legacy forwarding keeps working. Pending calls and
+  labelled replies survive a reconnect. Duplicate caller ids remain supported.
 
 ### Fixed
 

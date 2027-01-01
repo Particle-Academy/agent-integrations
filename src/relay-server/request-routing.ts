@@ -2,166 +2,269 @@ import { randomBytes } from "node:crypto";
 import { field, idKey, nested, replace, rpcFrames, type RpcFrame, type Span } from "./rpc-fields";
 
 export type RoutingOptions = {
-  /** Pending requests across this broker. Default 1000; a full table refuses new calls. */
+  /** Client calls per session. Default 1000; never limits legacy forwarding. */
   maxPendingRequests?: number;
-  /** Bytes retained for pending ids, labels and progress tokens. Default 1 MiB. */
+  /** Client calls across the broker. Default 10000. A session gets at most half. */
+  maxTotalPendingRequests?: number;
+  /** Estimated retained UTF-16 bytes plus accounting per session. Default 1 MiB. */
   maxPendingRequestBytes?: number;
+  /** The same across the broker. Default 32 MiB. A session gets at most half. */
+  maxTotalPendingRequestBytes?: number;
   /** Pending request lifetime in milliseconds. Default 4 hours. */
   pendingRequestTtlMs?: number;
 };
+type Kind = "client" | "host";
+type Owner = string | null;
+type Counter = { count: number; bytes: number };
+type Indexes = { wire: Map<string, Records>; progress: Map<string, Records>; owners: Map<Owner, Map<string, Records>> };
+type SessionState = { id: string; all: Records; legacy: Records; clientOrder: Records; hostOrder: Records; client: Counter; host: Counter; clientIndexes: Indexes; hostIndexes: Indexes };
 type Pending = {
-  session: string; owner: string | null; original: string; wire: string; batch: boolean;
-  progress?: string; wireProgress?: string; expires: number; bytes: number; host: boolean;
+  state: SessionState; kind: Kind; owner: Owner; original: string; originalKey: string; wire: string; wireKey: string;
+  progress?: string; progressKey?: string; wireProgress?: string; wireProgressKey?: string;
+  batch: boolean; legacy: boolean; expires: number; bytes: number; links: Link[]; live: boolean;
 };
-export type Delivery = { payload: string; to: string | null };
-type Success<T> = { ok: true; value: T; commit: () => void };
-type Failure = { ok: false; reason: "pending_request_limit" | "request_id_in_use" | "invalid_frame" | "ambiguous_client" };
-type Plan<T> = Success<T> | Failure;
+type Link = { value: Pending; list: Records; previous?: Link; next?: Link };
+
+/** Intrusive indexes make duplicate ids, expiry and eviction constant-time. */
+class Records {
+  first?: Link;
+  last?: Link;
+  size = 0;
+  readonly owners = new Map<Owner, number>();
+  constructor(private readonly open = () => {}, private readonly empty = () => {}) {}
+  append(value: Pending): Link {
+    const node: Link = { value, list: this, previous: this.last };
+    this.insert(node, this.last, undefined); return node;
+  }
+  private insert(node: Link, previous: Link | undefined, next: Link | undefined): void {
+    if (this.size === 0) this.open();
+    node.previous = previous; node.next = next;
+    if (previous) previous.next = node; else this.first = node;
+    if (next) next.previous = node; else this.last = node;
+    this.size++; this.owners.set(node.value.owner, (this.owners.get(node.value.owner) ?? 0) + 1);
+  }
+  remove(node: Link): () => void {
+    const { previous, next } = node;
+    if (previous) previous.next = next; else this.first = next;
+    if (next) next.previous = previous; else this.last = previous;
+    this.size--;
+    const count = this.owners.get(node.value.owner)! - 1;
+    if (count === 0) this.owners.delete(node.value.owner); else this.owners.set(node.value.owner, count);
+    if (this.size === 0) this.empty();
+    return () => this.insert(node, previous, next);
+  }
+}
+
+export type Delivery = { payload: string; to: Owner };
+type Failure = { ok: false; reason: "pending_request_limit" | "invalid_frame" | "ambiguous_client" };
+type Plan<T> = { ok: true; value: T; commit: () => void; rollback: () => void } | Failure;
 type Edit = { span: Span; value: string };
-
-/** Labels are routing names, not authenticated identities. Legacy has its own namespace. */
 export const ownerKey = (client: string | undefined): string => client === undefined ? "legacy" : `label:${client}`;
-const positive = (value: number | undefined, fallback: number) => value === undefined ? fallback : Number.isSafeInteger(value) && value >= 0 ? value : (() => { throw new Error("Invalid pending request limit"); })();
+const setting = (value: number | undefined, fallback: number) => {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid pending request limit");
+  return value;
+};
+const counter = (): Counter => ({ count: 0, bytes: 0 });
+const indexes = (): Indexes => ({ wire: new Map(), progress: new Map(), owners: new Map() });
+// Copy tokens without retaining a slice of a much larger request body. UTF-16
+// preserves even a lone surrogate in a caller-supplied string id.
+const own = (raw: string) => Buffer.from(raw, "utf16le").toString("utf16le");
 
-/** Kept beside the broker's process-local queues, never in a session metadata Store. */
 export class RequestRouting {
-  private readonly records = new Set<Pending>();
-  private readonly labelled = new Set<string>();
-  private readonly byWire = new Map<string, Pending>();
-  private readonly byCaller = new Map<string, Pending>();
-  private bytes = 0;
+  private readonly sessions = new Map<string, SessionState>();
+  private readonly order = new Records();
+  private readonly legacy = new Records();
+  private readonly clientOrder = new Records();
+  private readonly hostOrder = new Records();
+  private readonly client = counter();
+  private readonly host = counter();
   private readonly maxCount: number;
+  private readonly totalCount: number;
   private readonly maxBytes: number;
+  private readonly totalBytes: number;
   private readonly ttl: number;
+  private lastExpiry = 0;
+  private sequence = 0;
+  private readonly nonce = randomBytes(16).toString("hex");
 
   constructor(options: RoutingOptions) {
-    this.maxCount = positive(options.maxPendingRequests, 1000);
-    this.maxBytes = positive(options.maxPendingRequestBytes, 1024 * 1024);
-    this.ttl = positive(options.pendingRequestTtlMs, 4 * 60 * 60 * 1000);
+    this.totalCount = setting(options.maxTotalPendingRequests, 10000);
+    this.totalBytes = setting(options.maxTotalPendingRequestBytes, 32 * 1024 * 1024);
+    this.maxCount = Math.min(setting(options.maxPendingRequests, 1000), Math.floor(this.totalCount / 2));
+    this.maxBytes = Math.min(setting(options.maxPendingRequestBytes, 1024 * 1024), Math.floor(this.totalBytes / 2));
+    this.ttl = setting(options.pendingRequestTtlMs, 4 * 60 * 60 * 1000);
+  }
+  get bytes(): number { return this.client.bytes + this.host.bytes; }
+  clear(session?: string): void {
+    const records = session === undefined ? this.order : this.sessions.get(session)?.all;
+    while (records?.first) this.detach(records.first.value);
+  }
+  private expire(): void {
+    const now = Date.now();
+    while (this.order.first && this.order.first.value.expires <= now) this.detach(this.order.first.value);
+  }
+  private state(id: string): SessionState {
+    return this.sessions.get(id) ?? { id, all: new Records(), legacy: new Records(), clientOrder: new Records(), hostOrder: new Records(), client: counter(), host: counter(), clientIndexes: indexes(), hostIndexes: indexes() };
+  }
+  private bucket(index: Map<string, Records>, key: string): Records {
+    let records = index.get(key);
+    if (!records) records = new Records(() => index.set(key, records!), () => { if (index.get(key) === records) index.delete(key); });
+    return records;
+  }
+  private owned(index: Indexes, owner: Owner, key: string): Records {
+    const entries = index.owners.get(owner) ?? new Map<string, Records>();
+    // One record may register both an id and a progress token before either
+    // list opens. Both must use the same owner's index.
+    index.owners.set(owner, entries);
+    let records = entries.get(key);
+    if (!records) records = new Records(() => { index.owners.set(owner, entries); entries.set(key, records!); }, () => { if (entries.get(key) === records) entries.delete(key); if (entries.size === 0) index.owners.delete(owner); });
+    return records;
+  }
+  private attach(record: Pending): void {
+    const state = record.state; const index = state[record.kind === "client" ? "clientIndexes" : "hostIndexes"];
+    const lists = [this.order, state.all, record.kind === "client" ? this.clientOrder : this.hostOrder, record.kind === "client" ? state.clientOrder : state.hostOrder, this.bucket(index.wire, record.wireKey), this.owned(index, record.owner, `id:${record.originalKey}`)];
+    if (record.wireProgressKey !== undefined) lists.push(this.bucket(index.progress, record.wireProgressKey), this.owned(index, record.owner, `progress:${record.progressKey}`));
+    if (record.kind === "client" && record.legacy) lists.push(this.legacy, state.legacy);
+    record.links = lists.map((list) => list.append(record)); record.live = true;
+    for (const count of [this[record.kind], state[record.kind]]) { count.count++; count.bytes += record.bytes; }
+    this.sessions.set(state.id, state);
+  }
+  private detach(record: Pending): () => void {
+    if (!record.live) return () => {};
+    const restores = record.links.map((link) => link.list.remove(link)); record.live = false;
+    for (const count of [this[record.kind], record.state[record.kind]]) { count.count--; count.bytes -= record.bytes; }
+    if (record.state.all.size === 0) this.sessions.delete(record.state.id);
+    return () => {
+      for (const restore of restores) restore(); record.live = true;
+      for (const count of [this[record.kind], record.state[record.kind]]) { count.count++; count.bytes += record.bytes; }
+      this.sessions.set(record.state.id, record.state);
+    };
+  }
+  private transaction() {
+    const undo: (() => void)[] = []; const expiry = this.lastExpiry;
+    const rollback = () => { for (let i = undo.length - 1; i >= 0; i--) undo[i]!(); undo.length = 0; this.lastExpiry = expiry; };
+    return {
+      add: (record: Pending) => { this.attach(record); undo.push(() => { this.detach(record); }); },
+      remove: (record: Pending) => { undo.push(this.detach(record)); },
+      fail: (reason: Failure["reason"]): Failure => { rollback(); return { ok: false, reason }; },
+      result: <T>(value: T): Plan<T> => ({ ok: true, value, commit: () => { undo.length = 0; }, rollback }),
+    };
+  }
+  private make(state: SessionState, frame: RpcFrame, owner: Owner, kind: Kind, batch: boolean, rewrite: boolean, legacy: boolean): Pending {
+    const original = own(field(frame, "id")!); const originalKey = idKey(original);
+    const span = nested(frame, "params", "_meta", "progressToken");
+    const progress = span ? own(frame.raw.slice(span.start, span.end)) : undefined;
+    const progressKey = progress === undefined ? undefined : idKey(progress);
+    let wire: string; let wireKey: string;
+    do { wire = rewrite ? JSON.stringify(`relay:${this.nonce}${(this.sequence++).toString(16).padStart(12, "0")}`) : original; wireKey = rewrite ? idKey(wire) : originalKey; } while (rewrite && state.clientIndexes.wire.has(wireKey));
+    const wireProgress = progress === undefined ? undefined : rewrite ? JSON.stringify(`progress:${this.nonce}${(this.sequence++).toString(16).padStart(12, "0")}`) : progress;
+    const wireProgressKey = wireProgress === undefined ? undefined : rewrite ? idKey(wireProgress) : progressKey;
+    this.lastExpiry = Math.max(this.lastExpiry, Date.now() + this.ttl);
+    const bytes = 512 + 2 * [original, originalKey, wire, wireKey, progress ?? "", progressKey ?? "", wireProgress ?? "", wireProgressKey ?? "", owner ?? ""].reduce((sum, value) => sum + value.length, 0);
+    return { state, kind, owner, original, originalKey, wire, wireKey, progress, progressKey, wireProgress, wireProgressKey, batch, legacy, expires: this.lastExpiry, bytes, links: [], live: false };
+  }
+  private admit(record: Pending, transaction: ReturnType<RequestRouting["transaction"]>): boolean {
+    if (this.maxCount === 0 || record.bytes > this.maxBytes || record.bytes > this.totalBytes) return false;
+    const state = record.state; const global = this[record.kind]; const local = state[record.kind];
+    while (local.count >= this.maxCount || local.bytes + record.bytes > this.maxBytes || global.count >= this.totalCount || global.bytes + record.bytes > this.totalBytes) {
+      const localFull = local.count >= this.maxCount || local.bytes + record.bytes > this.maxBytes;
+      const victim = record.kind === "host" ? (localFull ? state.hostOrder : this.hostOrder).first?.value : (localFull ? state.legacy : this.legacy).first?.value;
+      if (!victim) return false;
+      transaction.remove(victim);
+    }
+    transaction.add(record); return true;
+  }
+  private wire(state: SessionState | undefined, kind: Kind, key: string, scoped: boolean): Pending | undefined {
+    const records = state?.[kind === "client" ? "clientIndexes" : "hostIndexes"].wire.get(key);
+    if (scoped && records && records.owners.size > 1) return undefined;
+    return records?.first?.value;
+  }
+  private caller(state: SessionState | undefined, kind: Kind, owner: Owner, key: string, newest = true): Pending | undefined {
+    const entries = state?.[kind === "client" ? "clientIndexes" : "hostIndexes"].owners.get(owner)?.get(key);
+    return newest ? entries?.last?.value : entries?.first?.value;
   }
 
-  noteClient(session: string, client: string | undefined): void { if (client !== undefined) this.labelled.add(session); }
-  scoped(session: string): boolean { return this.labelled.has(session); }
-  clear(session?: string, owner?: string): void {
-    for (const record of this.records) if ((session === undefined || record.session === session) && (owner === undefined || record.owner === owner)) this.remove(record);
-    if (owner === undefined) { if (session === undefined) this.labelled.clear(); else this.labelled.delete(session); }
-  }
-  private sweep(): void { for (const record of this.records) if (record.expires <= Date.now()) this.remove(record); }
-  private wireKey(record: Pick<Pending, "session" | "host" | "wire">): string { return JSON.stringify([record.session, record.host, idKey(record.wire)]); }
-  private callerKey(session: string, owner: string | null, id: string, host = false): string { return JSON.stringify([session, host, owner, idKey(id)]); }
-  private add(record: Pending): void { this.records.add(record); this.bytes += record.bytes; this.byWire.set(this.wireKey(record), record); this.byCaller.set(this.callerKey(record.session, record.owner, record.original, record.host), record); }
-  private remove(record: Pending): void {
-    if (!this.records.delete(record)) return;
-    this.bytes -= record.bytes;
-    const wire = this.wireKey(record); if (this.byWire.get(wire) === record) this.byWire.delete(wire);
-    const caller = this.callerKey(record.session, record.owner, record.original, record.host); if (this.byCaller.get(caller) === record) this.byCaller.delete(caller);
-  }
-  private lookup(session: string, raw: string, host = false): Pending | undefined { return this.byWire.get(JSON.stringify([session, host, idKey(raw)])); }
-  private progress(session: string, raw: string, host: boolean, owner?: string): Pending | undefined {
-    const key = idKey(raw);
-    return [...this.records].find((record) => record.session === session && record.host === host && (owner === undefined || record.owner === owner || record.owner === null) && record.wireProgress !== undefined && idKey(record.wireProgress) === key);
-  }
-  private make(session: string, owner: string | null, frame: RpcFrame, batch: boolean, rewrite: boolean, host = false): Pending {
-    const original = field(frame, "id")!; idKey(original);
-    const progressSpan = nested(frame, "params", "_meta", "progressToken");
-    const progress = progressSpan ? frame.raw.slice(progressSpan.start, progressSpan.end) : undefined;
-    if (progress !== undefined) idKey(progress);
-    const wire = rewrite ? JSON.stringify(`relay:${randomBytes(16).toString("hex")}`) : original;
-    const wireProgress = progress === undefined ? undefined : rewrite ? JSON.stringify(`progress:${randomBytes(16).toString("hex")}`) : progress;
-    const bytes = Buffer.byteLength(original + wire + (owner ?? "") + (progress ?? "") + (wireProgress ?? ""), "utf8") + 256;
-    return { session, owner, original, wire, batch, progress, wireProgress, expires: Date.now() + this.ttl, bytes, host };
-  }
-  private capacity(added: Pending[], removed: Pending[]): boolean {
-    const replacements = new Set(removed);
-    return this.records.size - replacements.size + added.length <= this.maxCount && this.bytes - [...replacements].reduce((sum, record) => sum + record.bytes, 0) + added.reduce((sum, record) => sum + record.bytes, 0) <= this.maxBytes;
-  }
-  private plan<T>(value: T, added: Pending[], removed: Pending[]): Plan<T> {
-    if (!this.capacity(added, removed)) return { ok: false, reason: "pending_request_limit" };
-    return { ok: true, value, commit: () => { for (const record of removed) this.remove(record); for (const record of added) this.add(record); } };
-  }
-
-  inbound(session: string, payload: string, client: string | undefined, rewrite: boolean): Plan<string | null> {
-    this.sweep(); this.noteClient(session, client);
-    const owner = ownerKey(client); const parsed = rpcFrames(payload); const output: string[] = [];
-    const added: Pending[] = []; const removed: Pending[] = [];
+  inbound(session: string, payload: string, client: string | undefined, scoped: boolean, strict = false): Plan<string | null> {
+    this.expire(); const transaction = this.transaction(); const state = this.state(session); const owner = ownerKey(client);
+    const parsed = rpcFrames(payload); const output: string[] = []; let unchanged = true; let count = 0;
     try {
       for (const frame of parsed.frames) {
-        const id = field(frame, "id"); const methodRaw = field(frame, "method"); const method = methodRaw === undefined ? undefined : JSON.parse(methodRaw) as string;
+        count++; const id = field(frame, "id"); const rawMethod = field(frame, "method");
+        const value: unknown = rawMethod === undefined ? undefined : JSON.parse(rawMethod); const method = typeof value === "string" ? value : undefined;
         const edits: Edit[] = [];
         if (method !== undefined && id !== undefined) {
-          const previous = this.byCaller.get(this.callerKey(session, owner, id));
-          if (previous && (rewrite || previous.wire !== previous.original)) return { ok: false, reason: "request_id_in_use" };
-          if (added.some((record) => idKey(record.original) === idKey(id))) return { ok: false, reason: "request_id_in_use" };
-          if (previous) removed.push(previous);
-          const record = this.make(session, owner, frame, parsed.batch, rewrite); added.push(record);
-          if (rewrite) {
+          const record = this.make(state, frame, owner, "client", parsed.batch, scoped, !scoped);
+          if (!this.admit(record, transaction) && scoped) return transaction.fail("pending_request_limit");
+          if (scoped) {
             edits.push({ span: frame.fields.get("id")!, value: record.wire });
             const progress = nested(frame, "params", "_meta", "progressToken"); if (progress) edits.push({ span: progress, value: record.wireProgress! });
           }
-        } else if (method === "notifications/cancelled" && this.scoped(session)) {
-          const span = nested(frame, "params", "requestId"); if (!span) continue;
-          const original = frame.raw.slice(span.start, span.end);
-          const record = this.byCaller.get(this.callerKey(session, owner, original)); if (!record) continue;
+        } else if (method === "notifications/cancelled" && scoped) {
+          const span = nested(frame, "params", "requestId");
+          const record = span ? this.caller(state, "client", owner, `id:${idKey(frame.raw.slice(span.start, span.end))}`) : undefined;
+          if (!span || !record) { unchanged = false; continue; }
           edits.push({ span, value: record.wire });
-        } else if (method === "notifications/progress" && this.scoped(session)) {
-          const span = nested(frame, "params", "progressToken"); if (!span) continue;
-          const record = this.progress(session, frame.raw.slice(span.start, span.end), true, owner); if (!record) continue;
-        } else if (method === undefined && id !== undefined && this.scoped(session)) {
-          const record = this.lookup(session, id, true); if (!record || (record.owner !== null && record.owner !== owner)) continue;
-          if (removed.includes(record)) continue;
-          removed.push(record);
+        } else if (method === "notifications/progress" && strict) {
+          const span = nested(frame, "params", "progressToken"); const key = span ? `progress:${idKey(frame.raw.slice(span.start, span.end))}` : "";
+          const record = this.caller(state, "host", owner, key) ?? this.caller(state, "host", null, key);
+          if (!record) { unchanged = false; continue; }
+        } else if (method === undefined && id !== undefined && strict) {
+          const key = `id:${idKey(id)}`; const record = this.caller(state, "host", owner, key, false) ?? this.caller(state, "host", null, key, false);
+          if (!record) { unchanged = false; continue; } transaction.remove(record);
         }
-        output.push(edits.length ? replace(frame, edits) : frame.raw);
+        const raw = edits.length ? replace(frame, edits) : frame.raw; output.push(raw); unchanged &&= raw === frame.raw;
       }
-    } catch { return { ok: false, reason: "invalid_frame" }; }
-    const unchanged = output.length === parsed.frames.length && output.every((raw, index) => raw === parsed.frames[index]!.raw);
-    return this.plan(output.length === 0 ? null : unchanged ? payload : parsed.batch ? `[${output.join(",")}]` : output[0]!, added, removed);
+    } catch { return transaction.fail("invalid_frame"); }
+    return transaction.result(output.length === 0 ? null : unchanged && output.length === count ? payload : parsed.batch ? `[${output.join(",")}]` : output[0]!);
   }
 
   outbound(session: string, payload: string, clients: Set<string>, strict: boolean): Plan<Delivery[]> {
-    this.sweep(); const parsed = rpcFrames(payload); const added: Pending[] = []; const removed: Pending[] = [];
-    const grouped = new Map<string | null, { items: string[]; batch: boolean }>();
-    const append = (to: string | null, raw: string, batch: boolean) => {
+    this.expire(); const transaction = this.transaction(); const state = this.state(session);
+    const scoped = strict || [...clients].some((client) => client !== ownerKey(undefined));
+    const parsed = rpcFrames(payload); const grouped = new Map<Owner, { items: string[]; batch: boolean }>();
+    let unchanged = true; let count = 0; let emitted = 0; let hasResponse = false;
+    const append = (to: Owner, raw: string, batch: boolean) => {
       let group = grouped.get(to); if (!group) { group = { items: [], batch }; grouped.set(to, group); }
-      group.items.push(raw); group.batch ||= batch;
+      group.items.push(raw); group.batch ||= batch; emitted++;
     };
     try {
       for (const frame of parsed.frames) {
-        const id = field(frame, "id"); const methodRaw = field(frame, "method"); const method = methodRaw === undefined ? undefined : JSON.parse(methodRaw) as string;
-        const edits: Edit[] = []; let to: string | null = null; let batch = parsed.batch;
+        count++; const id = field(frame, "id"); const rawMethod = field(frame, "method");
+        const value: unknown = rawMethod === undefined ? undefined : JSON.parse(rawMethod); const method = typeof value === "string" ? value : undefined;
+        const edits: Edit[] = []; let to: Owner = null; let batch = parsed.batch;
         if (method === undefined && id !== undefined) {
-          const record = this.lookup(session, id);
-          if (!record) { if (this.scoped(session)) continue; }
+          hasResponse = true; const record = this.wire(state, "client", idKey(id), scoped);
+          if (!record) { if (scoped) { unchanged = false; continue; } to = ownerKey(undefined); }
           else {
-            if (removed.includes(record)) continue;
-            if (this.scoped(session)) { to = record.owner; batch = record.batch; edits.push({ span: frame.fields.get("id")!, value: record.original }); }
-            removed.push(record);
+            to = scoped || clients.size === 0 ? record.owner : ownerKey(undefined); batch = record.batch;
+            edits.push({ span: frame.fields.get("id")!, value: record.original }); transaction.remove(record);
           }
         } else if (method !== undefined && id !== undefined) {
-          if (strict && clients.size !== 1) return { ok: false, reason: "ambiguous_client" };
+          if (strict && clients.size !== 1) return transaction.fail("ambiguous_client");
           to = strict ? [...clients][0]! : null;
-          const previous = this.lookup(session, id, true); if (previous) return { ok: false, reason: "request_id_in_use" };
-          if (added.some((record) => record.host && idKey(record.original) === idKey(id))) return { ok: false, reason: "request_id_in_use" };
-          added.push(this.make(session, to, frame, parsed.batch, false, true));
-        } else if ((method === "notifications/progress" || method === "notifications/cancelled") && this.scoped(session)) {
-          const span = nested(frame, "params", method === "notifications/progress" ? "progressToken" : "requestId"); if (!span) continue;
-          const raw = frame.raw.slice(span.start, span.end);
-          const record = method === "notifications/progress" ? this.progress(session, raw, false) : this.lookup(session, raw, true);
-          if (!record) continue;
-          to = record.owner;
-          edits.push({ span, value: method === "notifications/progress" ? record.progress! : record.original });
+          if (strict) {
+            const record = this.make(state, frame, to, "host", parsed.batch, false, false);
+            if (!this.admit(record, transaction)) return transaction.fail("pending_request_limit");
+          }
+        } else if (method === "notifications/progress" || (method === "notifications/cancelled" && strict)) {
+          const progress = method === "notifications/progress"; const span = nested(frame, "params", progress ? "progressToken" : "requestId");
+          const key = span ? idKey(frame.raw.slice(span.start, span.end)) : "";
+          const bucket = progress ? state.clientIndexes.progress.get(key) : state.hostIndexes.wire.get(key);
+          const record = bucket && (!scoped || bucket.owners.size <= 1) ? bucket.last?.value : undefined;
+          if (!record) { if (scoped) { unchanged = false; continue; } }
+          else {
+            to = scoped || clients.size === 0 ? record.owner : ownerKey(undefined);
+            if (span) edits.push({ span, value: progress ? record.progress! : record.original });
+          }
         }
-        append(to, edits.length ? replace(frame, edits) : frame.raw, batch);
+        const raw = edits.length ? replace(frame, edits) : frame.raw; unchanged &&= raw === frame.raw;
+        append(to, raw, batch);
       }
-    } catch { return { ok: false, reason: "invalid_frame" }; }
+    } catch { return transaction.fail("invalid_frame"); }
     let deliveries = [...grouped].map(([to, group]) => ({ to, payload: group.batch || group.items.length > 1 ? `[${group.items.join(",")}]` : group.items[0]! }));
-    // Exact legacy wire bytes, including whitespace, are deliberately unchanged.
-    // A response remains for legacy readers even if the first reader arrives
-    // later with a label. Do not reclassify a held batch as a notification.
-    if (!this.scoped(session)) {
-      const response = parsed.frames.some((frame) => field(frame, "method") === undefined && field(frame, "id") !== undefined);
-      deliveries = [{ to: response ? ownerKey(undefined) : null, payload }];
-    }
-    return this.plan(deliveries, added, removed);
+    if (unchanged && emitted === count && !scoped && hasResponse && clients.size > 0) deliveries = [{ to: ownerKey(undefined), payload }];
+    else if (unchanged && emitted === count && deliveries.length === 1) deliveries[0]!.payload = payload;
+    return transaction.result(deliveries);
   }
 }

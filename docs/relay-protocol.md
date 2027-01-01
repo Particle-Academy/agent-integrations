@@ -150,19 +150,30 @@ SSE subscription and polling, with an instruction to update the client and add a
 browser host still needs no label. Without this switch, legacy broadcast remains
 available and labels alone are not an access-control boundary.
 
-Pending calls are bounded across one broker by `maxPendingRequests` (1000) and
-`maxPendingRequestBytes` (1 MiB of retained ids, tokens and accounting overhead).
-They expire after `pendingRequestTtlMs` (4 hours). These settings are configurable,
-also through `--max-pending-requests`, `--max-pending-request-bytes` and
-`--pending-request-ttl-ms`, or the matching uppercase underscore environment
-variables. A full table refuses a new call instead of evicting an existing one.
-The relay never automatically repeats an accepted call.
+Pending client calls are bounded per session by `maxPendingRequests` (1000) and
+`maxPendingRequestBytes` (1 MiB of retained UTF-16 ids, tokens and accounting).
+The broker totals are `maxTotalPendingRequests` (10000) and
+`maxTotalPendingRequestBytes` (32 MiB). A session can use at most half either
+broker total, even if its own configured bound is higher, reserving capacity for
+other sessions. Host requests use a separate pool with the same bounds; they
+never consume client-call capacity. Pending calls expire after
+`pendingRequestTtlMs` (4 hours). Each setting also has a matching kebab-case CLI
+flag and uppercase underscore environment variable, for example
+`--max-total-pending-requests` and `MAX_TOTAL_PENDING_REQUESTS`.
 
-A client's pending calls are discarded when its last receive connection ends;
-completed replies already queued for that label remain available on reconnect.
-Use the same label when reconnecting. Long-poll subscribers remain connected
-between polls until the existing idle expiry. Session end clears all pending
-state. Do not automatically repeat an unfinished call: its effects may have run.
+With a labelled subscriber or `requireClientLabel`, a full scoped table refuses
+the new call before forwarding anything. All-legacy forwarding is never refused
+by this table: correlation there is best-effort and evicts its oldest records.
+Duplicate request ids are accepted, including after a client restarts; scoped
+calls receive distinct wire ids. Cancellation addresses the owner's newest
+still-pending call with that id. A labelled send alone does not change legacy
+receive behavior. If the reply falls back to a legacy receive stream, its
+original id is still restored. The relay never automatically repeats a call.
+
+Disconnecting keeps pending calls until their answer, expiry, eviction or session
+end. A completed labelled reply waits for the same label across a reconnect,
+subject to the queue limits. Use the same label when reconnecting. Do not repeat
+an unfinished call automatically: its effects may already have run.
 
 Our bridges do not start sampling or elicitation requests. A custom host's
 requests keep their ids and broadcast with the switch off; with the switch on,

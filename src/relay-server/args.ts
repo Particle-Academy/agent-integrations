@@ -22,7 +22,9 @@ export type RelayCliConfig = {
   allowQueryTokens: boolean;
   requireClientLabel: boolean;
   maxPendingRequests: number;
+  maxTotalPendingRequests: number;
   maxPendingRequestBytes: number;
+  maxTotalPendingRequestBytes: number;
   pendingRequestTtlMs: number;
   port: number;
   host: string;
@@ -41,13 +43,15 @@ export type RelayCliConfig = {
 
 export type ParseResult = { ok: true; config: RelayCliConfig } | { ok: false; error: string };
 
-type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors" | "allowQueryTokens" | "requireClientLabel" | "maxPendingRequests" | "maxPendingRequestBytes" | "pendingRequestTtlMs";
+type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors" | "allowQueryTokens" | "requireClientLabel" | "maxPendingRequests" | "maxTotalPendingRequests" | "maxPendingRequestBytes" | "maxTotalPendingRequestBytes" | "pendingRequestTtlMs";
 
 const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
   allowQueryTokens: { flag: "--allow-query-tokens", env: "ALLOW_QUERY_TOKENS", fallback: "true" },
   requireClientLabel: { flag: "--require-client-label", env: "REQUIRE_CLIENT_LABEL", fallback: "false" },
   maxPendingRequests: { flag: "--max-pending-requests", env: "MAX_PENDING_REQUESTS", fallback: "1000" },
+  maxTotalPendingRequests: { flag: "--max-total-pending-requests", env: "MAX_TOTAL_PENDING_REQUESTS", fallback: "10000" },
   maxPendingRequestBytes: { flag: "--max-pending-request-bytes", env: "MAX_PENDING_REQUEST_BYTES", fallback: "1048576" },
+  maxTotalPendingRequestBytes: { flag: "--max-total-pending-request-bytes", env: "MAX_TOTAL_PENDING_REQUEST_BYTES", fallback: "33554432" },
   pendingRequestTtlMs: { flag: "--pending-request-ttl-ms", env: "PENDING_REQUEST_TTL_MS", fallback: "14400000" },
   port: { flag: "--port", env: "PORT", fallback: "8787" },
   // Loopback by default: this relay fronts terminal_run (RCE) and register is
@@ -126,10 +130,10 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
     return { ok: false, error: `invalid ${named("ttlMs")}: ${raw.ttlMs}` };
   }
 
-  const limits = { maxHeldFrames: 0, maxQueuedBytesPerSession: 0, maxQueuedBytes: 0, maxPendingRequests: 0, maxPendingRequestBytes: 0, pendingRequestTtlMs: 0 };
+  const limits = { maxHeldFrames: 0, maxQueuedBytesPerSession: 0, maxQueuedBytes: 0, maxPendingRequests: 0, maxTotalPendingRequests: 0, maxPendingRequestBytes: 0, maxTotalPendingRequestBytes: 0, pendingRequestTtlMs: 0 };
   for (const key of Object.keys(limits) as (keyof typeof limits)[]) {
     limits[key] = Number(raw[key]);
-    if (!Number.isInteger(limits[key]) || limits[key] < 0) {
+    if (!Number.isSafeInteger(limits[key]) || limits[key] < 0) {
       return { ok: false, error: `invalid ${named(key)}: ${raw[key]}` };
     }
   }

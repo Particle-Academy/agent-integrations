@@ -38,6 +38,7 @@ export class FrameList {
   constructor(
     private readonly ledger: FrameLedger,
     private readonly session: SessionFrames,
+    private readonly onEmpty?: (list: FrameList) => void,
   ) {}
 
   get length(): number {
@@ -70,19 +71,22 @@ export class FrameList {
   shift(): QueuedFrame | undefined {
     const frame = this.frames.shift();
     if (frame) this.count(frame, -1);
+    if (frame && this.frames.length === 0) this.onEmpty?.(this);
     return frame;
   }
 
   takeAll(): QueuedFrame[] {
     const taken = this.frames.splice(0);
     for (const frame of taken) this.count(frame, -1);
+    if (taken.length > 0) this.onEmpty?.(this);
     return taken;
   }
 
   /** Empty it and let go of it. Nothing can be added afterwards. */
   close(): void {
-    this.takeAll();
+    if (!this.open) return;
     this.open = false;
+    this.takeAll();
     this.ledger.forget(this.session, this);
   }
 
@@ -112,13 +116,13 @@ export class FrameLedger {
     return { payload, to, seq: ++this.seq, bytes: Buffer.byteLength(payload, "utf8"), copies: 0, taken: 0 };
   }
 
-  list(sessionId: string): FrameList {
+  list(sessionId: string, onEmpty?: (list: FrameList) => void): FrameList {
     let session = this.sessions.get(sessionId);
     if (!session) {
       session = { id: sessionId, bytes: 0, lists: new Set() };
       this.sessions.set(sessionId, session);
     }
-    const list = new FrameList(this, session);
+    const list = new FrameList(this, session, onEmpty);
     session.lists.add(list);
     return list;
   }

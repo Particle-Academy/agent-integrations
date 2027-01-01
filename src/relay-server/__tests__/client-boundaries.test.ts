@@ -151,14 +151,17 @@ describe("relay client boundaries", () => {
     expect(send(request(2), "first")).toEqual({ ok: true });
   });
 
-  it("expires pending correlations and clears them when the client disconnects", async () => {
+  it("expires pending correlations and keeps live calls across a disconnect", async () => {
     const now = vi.spyOn(Date, "now").mockReturnValue(1000);
     const { reader, send, reply } = setup({ maxPendingRequests: 1, pendingRequestTtlMs: 100 });
     const page = reader(undefined, "inbound"); const first = reader("first");
     send(request(1), "first"); await turn(); const old = calls(page.frames())[0]!.id;
     now.mockReturnValue(1101); expect(send(request(2), "first")).toEqual({ ok: true });
     reply(answer(old, "expired")); await turn(); expect(first.frames()).toEqual([]);
-    first.close(); await turn(); reader("second"); expect(send(request(3), "second")).toEqual({ ok: true });
+    const secondWire = calls(page.frames())[1]!.id;
+    first.close(); await turn(); reader("second");
+    expect(send(request(3), "second")).toMatchObject({ ok: false, reason: "pending_request_limit" });
+    reply(answer(secondWire, "completed")); expect(send(request(3), "second")).toEqual({ ok: true });
     now.mockRestore();
   });
 

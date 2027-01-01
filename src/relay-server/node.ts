@@ -78,7 +78,6 @@ const ROUTING_ERRORS: Record<string, { status: number; message: string }> = {
   client_label_required: { status: 400, message: "Update the relay client and supply the same non-empty client label on sends and receives." },
   client_label_mismatch: { status: 403, message: "This subscriber belongs to another client label. Open a new receive connection." },
   pending_request_limit: { status: 429, message: "The relay's pending request limit is full. This request was not forwarded." },
-  request_id_in_use: { status: 409, message: "This client already has a pending request with that id." },
   ambiguous_client: { status: 409, message: "A host request requires exactly one connected client while client labels are required." },
 };
 
