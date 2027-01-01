@@ -120,7 +120,9 @@ describe("a frame sent while nobody listens", () => {
 
 describe("a held reply keeps to the client that asked", () => {
   it("waits for that client when another arrives first", async () => {
+    const alice = join("outbound", "alice");
     broker.inbox("sess", TOKEN, request(7), { client: "alice" });
+    alice.unsubscribe();
     broker.outbox("sess", TOKEN, await forwardedReply(broker, "sess", TOKEN, reply(7)));
 
     expect(await drain(join("outbound", "mallory"))).toEqual([]);
