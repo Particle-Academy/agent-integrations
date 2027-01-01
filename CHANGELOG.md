@@ -11,6 +11,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.36.2] - 2027-01-01
+
+A security patch for the 0.4 line.
+
+### Security
+
+- Relay replies, batches, cancellation and progress keep client request ids
+  separate. Update the relay first, then clients; enable `requireClientLabel`
+  only after all clients send labels. Labels are routing, not authentication:
+  share session tokens only with trusted clients. Pending metadata and unread
+  queues have configurable per-session and broker limits. Legacy forwarding,
+  duplicate ids and pending calls across reconnect remain supported.
+- Staging bridges can require human confirmation with `confirmBy: "human"`.
+  The maintenance default remains `"agent"`; apps using staging should choose
+  human confirmation and call the bridge's host confirmation API themselves.
+
+### Fixed
+
+- Corrected multi-instance relay guidance: a shared session `Store` does not
+  share queues or request routing. Route every request of a session to the same
+  broker process.
+
 ## [0.36.1] — 2026-12-24
 
 A security patch for the 0.4 line.

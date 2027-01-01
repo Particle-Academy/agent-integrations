@@ -40,6 +40,12 @@ export type NodeRelayOptions = RelayBrokerOptions & {
 
 export type NodeHandler = (req: IncomingMessage, res: ServerResponse) => unknown | Promise<unknown>;
 
+const ROUTING_ERRORS: Record<string, { status: number; message: string }> = {
+  client_label_required: { status: 400, message: "Update the relay client and supply the same non-empty client label on sends and receives." },
+  pending_request_limit: { status: 429, message: "The relay's pending request limit is full. This request was not forwarded." },
+  ambiguous_client: { status: 409, message: "A host request requires exactly one connected client while client labels are required." },
+};
+
 export type NodeRelay = {
   broker: RelayBroker;
   /** Single-handler shape — routes internally based on method + URL. */
@@ -156,10 +162,16 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       try { body = await readBody(req); } catch (e) {
         return json(res, 413, { error: e instanceof Error ? e.message : "payload_error" });
       }
-      const ok = direction === "inbound"
-        ? broker.inbox(session, token, body)
-        : broker.outbox(session, token, body);
-      return json(res, ok ? 200 : 401, ok ? { ok: true } : { error: "invalid_token_or_frame" });
+      const result = broker.accept(session, token, direction, body, { client: getQuery(req).get("client") ?? undefined });
+      if (!result.ok && result.reason in ROUTING_ERRORS) {
+        const error = ROUTING_ERRORS[result.reason]!;
+        return json(res, error.status, { error: result.reason, message: error.message });
+      }
+      if (!result.ok && result.reason === "relay_busy") {
+        res.setHeader("retry-after", "1");
+        return json(res, 503, { error: "relay_busy" });
+      }
+      return json(res, result.ok ? 200 : 401, result.ok ? { ok: true } : { error: "invalid_token_or_frame" });
     };
   }
 
@@ -177,8 +189,12 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
     const token = q.get("token") ?? "";
     const direction = q.get("direction") === "outbound" ? "outbound" : "inbound";
 
-    const sub = broker.subscribe(session, token, direction);
+    const sub = broker.subscribe(session, token, direction, { client: q.get("client") ?? undefined });
     if (!sub.ok) {
+      if (sub.reason in ROUTING_ERRORS) {
+        const error = ROUTING_ERRORS[sub.reason]!;
+        return json(res, error.status, { error: sub.reason, message: error.message });
+      }
       res.statusCode = 401;
       res.setHeader("content-type", "text/event-stream");
       res.write(`event: error\ndata: ${sub.reason}\n\n`);

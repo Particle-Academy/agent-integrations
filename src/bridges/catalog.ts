@@ -1,7 +1,7 @@
 import { textResult, errorResult } from "../mcp/server";
 import type { ToolHost } from "../mcp/tool-host";
 import type { JsonObject } from "../mcp/types";
-import type { Bridge } from "./types";
+import type { Bridge, ConfirmBy } from "./types";
 import { wrapToolWithActivity } from "../presence/wrap-tool-with-activity";
 import type { AgentTarget } from "../presence/types";
 import { pushUndoEntry } from "../undo/undo-stack";
@@ -108,6 +108,8 @@ export type CatalogBridgeOptions = {
    * checkout-url tools are unaffected.
    */
   pendingMode?: boolean;
+  /** Default agent preserves confirm:true. Human requires the host confirm hook instead. */
+  confirmBy?: ConfirmBy;
   /** Host confirm hook for destructive ops (pendingMode). Resolves true to proceed. */
   confirm?: (req: { action: string; id: string; label: string }) => Promise<boolean> | boolean;
 };
@@ -138,6 +140,7 @@ export function registerCatalogBridge(host: ToolHost, options: CatalogBridgeOpti
   const { adapter } = options;
   const agent = { ...DEFAULT_AGENT, ...(options.agent ?? {}) };
   const pendingMode = options.pendingMode ?? true;
+  const agentConfirms = (options.confirmBy ?? "agent") === "agent";
   const catalogId = adapter.id ?? "catalog";
   const disposers: Array<() => void> = [];
 
@@ -189,7 +192,8 @@ export function registerCatalogBridge(host: ToolHost, options: CatalogBridgeOpti
       const ok = await options.confirm({ action, id, label });
       return ok ? null : errorResult(`Declined: ${action} ${id} (human did not confirm).`);
     }
-    // No host confirm hook → require an explicit confirm:true arg as the staged ack.
+    if (!agentConfirms) return errorResult(`${action} needs a person to confirm it (pendingMode), and this host wired no confirm hook, so it cannot be applied from here.`);
+    // The maintenance default retains the explicit agent confirmation argument.
     if (!hasConfirmArg) {
       return errorResult(`${action} is staged (pendingMode). Re-call with confirm:true to apply, or wire a host confirm hook.`);
     }

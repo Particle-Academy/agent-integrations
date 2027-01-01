@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createServer } from "node:http";
 import { createNodeRelay } from "./node";
+import { parseRelayLimits } from "./limits";
 
 /**
  * `agent-integrations-relay` — standalone Node HTTP server hosting the
@@ -22,7 +23,8 @@ import { createNodeRelay } from "./node";
  * pass without authenticating.
  */
 async function main() {
-  const argv = process.argv.slice(2);
+  const parsed = parseRelayLimits(process.argv.slice(2), process.env);
+  const argv = parsed.argv;
   let port = Number(process.env.PORT ?? 8787);
   // Loopback by default: this relay fronts terminal_run (RCE) and register is
   // unauthenticated, so it must not listen on all interfaces unless the operator
@@ -55,7 +57,7 @@ async function main() {
     process.exit(2);
   }
 
-  const relay = createNodeRelay({ pathPrefix: prefix, ttlMs, corsAllowOrigin: cors });
+  const relay = createNodeRelay({ ...parsed.options, pathPrefix: prefix, ttlMs, corsAllowOrigin: cors });
 
   const server = createServer((req, res) => {
     // Health: GET / always 200 so platform health checks succeed without auth.
@@ -104,6 +106,28 @@ Options:
                       Pass 0.0.0.0 to expose on all interfaces (prints a warning).
   --prefix <path>     URL path prefix (env: PREFIX). Default "".
   --ttl-ms <n>        Session TTL ms (env: TTL_MS). Default 14_400_000.
+  --require-client-label <true|false>
+                     Refuse unlabelled remote clients (REQUIRE_CLIENT_LABEL).
+                     Default false; update clients before enabling it.
+  --max-pending-requests <n>
+                     Calls per session (MAX_PENDING_REQUESTS). Default 1000.
+  --max-total-pending-requests <n>
+                     Broker total (MAX_TOTAL_PENDING_REQUESTS). Default 10000.
+                     One session gets at most half the broker total.
+  --max-pending-request-bytes <n>
+                     Metadata per session (MAX_PENDING_REQUEST_BYTES).
+                     Default 1_048_576; UTF-16 text plus accounting overhead.
+  --max-total-pending-request-bytes <n>
+                     Broker total (MAX_TOTAL_PENDING_REQUEST_BYTES).
+                     Default 33_554_432; one session gets at most half.
+  --pending-request-ttl-ms <n>
+                     Pending lifetime (PENDING_REQUEST_TTL_MS). Default 14_400_000.
+  --max-queued-bytes-per-session <n>
+                     Unread queue bytes (MAX_QUEUED_BYTES_PER_SESSION).
+                     Default 1_048_576; oldest frames beyond it are dropped.
+  --max-queued-bytes <n>
+                     Broker unread bytes (MAX_QUEUED_BYTES). Default 33_554_432.
+                     A frame that must wait beyond it is refused with 503.
   --cors <origin>     CORS Access-Control-Allow-Origin (env: CORS_ALLOW_ORIGIN). Default "*".
   -h, --help          Show this help.
 

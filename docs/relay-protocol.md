@@ -55,3 +55,61 @@ A single `MicroMcpServer` can have multiple transports attached at once (e.g. an
 - **Per-session scope.** A relay channel maps 1:1 to a collab session. Tools mutate that session's state; an agent connected to session A cannot reach session B unless the host app routes it there.
 - **Authorization is the host's job.** The relay carries opaque frames — gate channel access with the same auth your collab session already uses.
 - **Tool surface is intentional.** Bridges register only the tools you want exposed. To restrict an agent (e.g. read-only mode), register a subset of the bridge's tools or unregister mutators after install.
+
+## Multiple clients, routing and limits
+
+Send the same optional `client` query parameter on inbox posts and the outbound
+events subscription. Labelled subscribers enable private wire ids, owner-only
+replies, batch splitting, cancellation and progress. Unknown replies are dropped
+while scoped. Ordinary notifications continue to broadcast. Two connections with
+the same label share replies. Labels are routing, not authentication: every
+holder of a session token can choose a label, so share it only with trusted clients.
+
+`requireClientLabel` defaults to false. Enable it only after updating clients;
+unlabelled remote posts and outbound subscriptions then return HTTP 400 with
+`error: "client_label_required"` and an update instruction. The browser host
+requires no label. This maintenance line keeps its SSE transport and query-token
+authentication; it does not add polling or change authentication negotiation.
+
+Pending client calls are bounded per session by `maxPendingRequests` (1000) and
+`maxPendingRequestBytes` (1 MiB of retained UTF-16 ids, tokens and accounting).
+The broker totals are `maxTotalPendingRequests` (10000) and
+`maxTotalPendingRequestBytes` (32 MiB). A session can use at most half either
+broker total, even if its own configured bound is higher, reserving capacity for
+other sessions. Host requests use a separate pool with the same bounds; they
+never consume client-call capacity. Pending calls expire after
+`pendingRequestTtlMs` (4 hours). Each setting also has a matching kebab-case CLI
+flag and uppercase underscore environment variable, for example
+`--max-total-pending-requests` and `MAX_TOTAL_PENDING_REQUESTS`.
+
+With a labelled subscriber or `requireClientLabel`, a full scoped table refuses
+the new call before forwarding anything. All-legacy forwarding is never refused
+by this table: correlation there is best-effort and evicts its oldest records.
+Duplicate request ids are accepted, including after a client restarts; scoped
+calls receive distinct wire ids. Cancellation addresses the owner's newest
+still-pending call with that id. A labelled send alone does not change legacy
+receive behavior. If the reply falls back to a legacy receive stream, its
+original id is still restored. The relay never automatically repeats a call.
+
+Disconnecting keeps pending calls until their answer, expiry, eviction or session
+end. A completed labelled reply waits for the same label across a reconnect,
+subject to the queue limits. Use the same label when reconnecting. Do not repeat
+an unfinished call automatically: its effects may already have run.
+
+The existing no-reader legacy drop behavior is unchanged. Only completed replies
+for a known labelled owner are held for reconnect; the session and broker queue
+byte limits also cover these held replies. `maxQueuedBytesPerSession` defaults
+to 1 MiB and drops the session's oldest unread frames beyond it. `maxQueuedBytes`
+defaults to 32 MiB across the broker; a frame that has to wait beyond it is refused
+with `relay_busy` (HTTP 503 and `Retry-After`). Counted as UTF-8 text once, plus
+256 bytes for each queue reference. Both limits have matching CLI flags and env
+variables. A refused batch forwards nothing and preserves earlier pending calls.
+
+Custom host requests retain their ids and broadcast with the strict switch off.
+With the switch on, exactly one connected client is required and only that client
+may answer. Host requests do not occupy client-call slots.
+
+Session metadata in a custom `Store` does not share queues or pending calls.
+Every send and receive for a session must reach the same broker process. Use
+session affinity when running several instances; a shared store alone is not a
+shared broker. Session end clears routing and queued replies.

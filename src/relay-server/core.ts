@@ -1,4 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { FrameLedger, type FrameList, type QueuedFrame } from "./frame-ledger";
+import { RequestRouting, ownerKey, type RoutingOptions } from "./request-routing";
 
 /**
  * RelayBroker — pure logic for the SSE+POST tunnel described in
@@ -14,9 +16,9 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
  *   const sub = broker.subscribe("session-id", "token", "inbound");
  *   for await (const payload of sub.frames()) yield encodeSse(payload);
  *
- * Storage is an in-memory Map by default — fine for a single relay
- * process. To run multiple instances behind a load balancer, swap
- * `MemoryStore` for a Redis-backed equivalent (same Store interface).
+ * Session metadata uses an in-memory Map by default. Queues and request routing
+ * are process-local even with a custom Store: every request for a session must
+ * reach the same broker process. A shared Store alone is not a shared broker.
  */
 
 export type Direction = "inbound" | "outbound";
@@ -34,9 +36,19 @@ export type Subscriber = {
   direction: Direction;
   queue: string[];
   resolveNext: ((frame: string | null) => void) | null;
+  /** Routing label, not authenticated identity. */
+  client?: string;
 };
 
-export type RelayBrokerOptions = {
+type LiveSubscriber = Omit<Subscriber, "queue"> & { queue: FrameList; ended: boolean };
+
+export type RelayBrokerOptions = RoutingOptions & {
+  /** Refuse unlabelled remote sends and subscriptions. Default false. */
+  requireClientLabel?: boolean;
+  /** UTF-8 frame bytes plus queue overhead per session. Default 1 MiB. */
+  maxQueuedBytesPerSession?: number;
+  /** The same for all sessions. Default 32 MiB; a full relay refuses new frames. */
+  maxQueuedBytes?: number;
   /** Sessions auto-expire after this many ms of inactivity. Default 4h. */
   ttlMs?: number;
   /** Cleanup tick interval in ms. Default 60 000. */
@@ -71,10 +83,18 @@ export class RelayBroker {
   private readonly ttlMs: number;
   private readonly store: Store;
   /** Per-session, per-direction subscriber list. */
-  private subs: Map<string, Map<string, Map<string, Subscriber>>> = new Map();
+  private subs: Map<string, Map<Direction, Map<string, LiveSubscriber>>> = new Map();
+  private readonly ledger: FrameLedger;
+  private readonly routing: RequestRouting;
+  private readonly requireClientLabel: boolean;
+  /** Only addressed replies wait for a labelled client's reconnect. Legacy drops stay unchanged. */
+  private readonly held = new Map<string, Map<string, FrameList>>();
   private reaper?: ReturnType<typeof setInterval>;
 
   constructor(opts: RelayBrokerOptions = {}) {
+    this.ledger = new FrameLedger(budget(opts.maxQueuedBytesPerSession, 1024 * 1024), budget(opts.maxQueuedBytes, 32 * 1024 * 1024));
+    this.routing = new RequestRouting(opts);
+    this.requireClientLabel = opts.requireClientLabel ?? false;
     this.ttlMs = opts.ttlMs ?? 4 * 60 * 60 * 1000; // 4h
     this.store = opts.store ?? new MemoryStore();
     const tick = opts.reapIntervalMs ?? 60_000;
@@ -89,8 +109,15 @@ export class RelayBroker {
 
   dispose() {
     if (this.reaper) clearInterval(this.reaper);
+    for (const id of [...this.subs.keys()]) this.endSubscribers(id);
     this.subs.clear();
+    this.ledger.dropAll();
+    this.held.clear();
+    this.routing.clear();
   }
+
+  /** Bytes waiting in subscriber queues, including their accounting overhead. */
+  get queuedBytes(): number { return this.ledger.bytes; }
 
   /** Register a session id + token. Idempotent — same id+token re-registers,
    *  different token fails. */
@@ -113,8 +140,12 @@ export class RelayBroker {
 
   unregister(id: string, token: string): boolean {
     if (!this.validate(id, token)) return false;
+    this.endSubscribers(id);
     this.store.deleteSession(id);
     this.subs.delete(id);
+    this.ledger.drop(id);
+    this.held.delete(id);
+    this.routing.clear(id);
     return true;
   }
 
@@ -130,30 +161,53 @@ export class RelayBroker {
   }
 
   /** Push a frame onto the inbound queue (external agent → browser). */
-  inbox(id: string, token: string, payload: string): boolean {
-    if (!this.validate(id, token)) return false;
-    if (!this.isFrame(payload)) return false;
-    this.fanOut(id, "inbound", payload);
-    return true;
+  inbox(id: string, token: string, payload: string, opts: { client?: string } = {}): boolean {
+    return this.accept(id, token, "inbound", payload, opts).ok;
   }
 
   /** Push a frame onto the outbound queue (browser server → external agents). */
   outbox(id: string, token: string, payload: string): boolean {
-    if (!this.validate(id, token)) return false;
-    if (!this.isFrame(payload)) return false;
-    this.fanOut(id, "outbound", payload);
-    return true;
+    return this.accept(id, token, "outbound", payload).ok;
+  }
+
+  /** Structured refusal for HTTP adapters; the boolean inbox/outbox API stays available. */
+  accept(id: string, token: string, direction: Direction, payload: string, opts: { client?: string } = {}): AcceptResult {
+    if (!this.validate(id, token)) return { ok: false, reason: "invalid_token" };
+    if (!this.isFrame(payload)) return { ok: false, reason: "invalid_frame" };
+    const client = label(opts.client);
+    if (direction === "inbound") {
+      if (this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
+      const scoped = this.requireClientLabel || [...(this.subs.get(id)?.get("outbound")?.values() ?? [])].some((sub) => sub.client !== undefined);
+      const plan = this.routing.inbound(id, payload, client, scoped, this.requireClientLabel);
+      if (!plan.ok) return plan;
+      if (plan.value !== null && !this.fanOut(id, "inbound", plan.value)) { plan.rollback(); return { ok: false, reason: "relay_busy" }; }
+      plan.commit(); return { ok: true };
+    }
+    const clients = new Set([...(this.subs.get(id)?.get("outbound")?.values() ?? [])].map((sub) => ownerKey(sub.client)));
+    const plan = this.routing.outbound(id, payload, clients, this.requireClientLabel);
+    if (!plan.ok) return plan;
+    if (!this.deliverFrames(id, "outbound", plan.value.map((delivery) => this.ledger.frame(delivery.payload, delivery.to)))) { plan.rollback(); return { ok: false, reason: "relay_busy" }; }
+    plan.commit(); return { ok: true };
   }
 
   /**
    * Subscribe to a session's queue for one direction. Returns an iterable
    * the caller (an HTTP handler) pumps as SSE.
    */
-  subscribe(id: string, token: string, direction: Direction): SubscribeResult {
+  subscribe(id: string, token: string, direction: Direction, opts: { client?: string } = {}): SubscribeResult {
     if (!this.validate(id, token)) return { ok: false, reason: "invalid_token" };
+    const client = label(opts.client);
+    if (direction === "outbound" && this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
     const subscriberId = randomBytes(8).toString("hex");
-    const subscriber: Subscriber = { id: subscriberId, direction, queue: [], resolveNext: null };
+    const subscriber: LiveSubscriber = { id: subscriberId, direction, queue: this.ledger.list(id), resolveNext: null, ended: false, client };
     this.getDirSubs(id, direction).set(subscriberId, subscriber);
+    if (direction === "outbound" && client !== undefined) {
+      const lists = this.held.get(id); const key = ownerKey(client); const held = lists?.get(key);
+      if (held) {
+        for (const frame of held.takeAll()) subscriber.queue.push(frame);
+        held.close(); lists!.delete(key); if (lists!.size === 0) this.held.delete(id);
+      }
+    }
 
     // Notify the inbound side (= browser) that an outbound subscriber
     // (= external agent) just connected.
@@ -170,7 +224,17 @@ export class RelayBroker {
     }
 
     const unsubscribe = () => {
-      this.getDirSubs(id, direction).delete(subscriberId);
+      if (subscriber.ended) return;
+      const dir = this.subs.get(id)?.get(direction);
+      dir?.delete(subscriberId);
+      if (direction === "outbound" && client !== undefined) {
+        for (const frame of subscriber.queue.takeAll()) {
+          if (frame.to !== ownerKey(client) || frame.copies > 0 || frame.taken > 0) continue;
+          const next = this.readersOf(id, direction, frame)[0];
+          if (next) this.deliver(next, frame); else this.hold(id, frame);
+        }
+      }
+      this.endSubscriber(subscriber);
       if (direction === "outbound") {
         this.fanOut(
           id,
@@ -186,13 +250,14 @@ export class RelayBroker {
 
     /** Async generator the HTTP handler drains. Yields raw frame payloads;
      *  the handler is responsible for SSE framing (`event: mcp\ndata: …`). */
-    const frames = async function* (this: Subscriber): AsyncGenerator<string, void, void> {
+    const frames = async function* (this: LiveSubscriber): AsyncGenerator<string, void, void> {
       while (true) {
         if (this.queue.length > 0) {
-          const next = this.queue.shift();
-          if (next !== undefined) yield next;
+          const next = this.queue.take();
+          if (next !== undefined) yield next.payload;
           continue;
         }
+        if (this.ended) return;
         const next = await new Promise<string | null>((resolve) => {
           this.resolveNext = resolve;
         });
@@ -208,7 +273,6 @@ export class RelayBroker {
       frames: frames(),
       unsubscribe: () => {
         // Wake the generator and let it return cleanly.
-        subscriber.resolveNext?.(null);
         unsubscribe();
       },
     };
@@ -216,7 +280,7 @@ export class RelayBroker {
 
   // ────────────────────────────────────────────────────────────── internals
 
-  private getDirSubs(sessionId: string, direction: Direction): Map<string, Subscriber> {
+  private getDirSubs(sessionId: string, direction: Direction): Map<string, LiveSubscriber> {
     let bySession = this.subs.get(sessionId);
     if (!bySession) {
       bySession = new Map();
@@ -230,13 +294,64 @@ export class RelayBroker {
     return byDir;
   }
 
-  private fanOut(sessionId: string, direction: Direction, payload: string) {
-    const dir = this.subs.get(sessionId)?.get(direction);
-    if (!dir) return;
-    for (const sub of dir.values()) {
-      sub.queue.push(payload);
-      sub.resolveNext?.(sub.queue.shift() ?? null);
+  private fanOut(sessionId: string, direction: Direction, payload: string): boolean {
+    return this.deliverFrames(sessionId, direction, [this.ledger.frame(payload, null)]);
+  }
+
+  private readersOf(sessionId: string, direction: Direction, frame: QueuedFrame): LiveSubscriber[] {
+    return [...(this.subs.get(sessionId)?.get(direction)?.values() ?? [])].filter((sub) => frame.to === null || ownerKey(sub.client) === frame.to);
+  }
+
+  private deliverFrames(sessionId: string, direction: Direction, frames: QueuedFrame[]): boolean {
+    let extra = 0; const woken = new Set<LiveSubscriber>();
+    for (const frame of frames) {
+      const readers = this.readersOf(sessionId, direction, frame);
+      const copies = readers.length === 0 && direction === "outbound" && frame.to !== null && frame.to !== ownerKey(undefined) ? 1 : readers.filter((sub) => sub.resolveNext === null || woken.has(sub)).length;
+      if (copies > 0) {
+        if (!this.ledger.hasRoom(frame, copies, extra)) return false;
+        extra += frame.bytes + 256 * copies;
+      }
+      for (const sub of readers) woken.add(sub);
     }
+    for (const frame of frames) {
+      const readers = this.readersOf(sessionId, direction, frame);
+      for (const sub of readers) this.deliver(sub, frame);
+      if (readers.length === 0 && direction === "outbound") this.hold(sessionId, frame);
+    }
+    this.ledger.trim(sessionId);
+    return true;
+  }
+
+  private deliver(subscriber: LiveSubscriber, frame: QueuedFrame): void {
+    const waiting = subscriber.resolveNext;
+    if (waiting) { subscriber.resolveNext = null; frame.taken++; waiting(frame.payload); }
+    else subscriber.queue.push(frame);
+  }
+
+  private hold(sessionId: string, frame: QueuedFrame): void {
+    if (frame.to === null || frame.to === ownerKey(undefined)) return;
+    let lists = this.held.get(sessionId); if (!lists) { lists = new Map(); this.held.set(sessionId, lists); }
+    const target = frame.to;
+    let list = lists.get(target);
+    if (!list) {
+      const owners = lists;
+      list = this.ledger.list(sessionId, (empty) => {
+        if (owners.get(target) === empty) owners.delete(target);
+        if (owners.size === 0 && this.held.get(sessionId) === owners) this.held.delete(sessionId);
+        empty.close();
+      });
+      lists.set(target, list);
+    }
+    list.push(frame);
+  }
+
+  private endSubscriber(sub: LiveSubscriber): void {
+    sub.ended = true; sub.queue.close();
+    const waiting = sub.resolveNext; sub.resolveNext = null; waiting?.(null);
+  }
+
+  private endSubscribers(sessionId: string): void {
+    for (const dir of this.subs.get(sessionId)?.values() ?? []) for (const sub of dir.values()) this.endSubscriber(sub);
   }
 
   /**
@@ -278,17 +393,17 @@ export class RelayBroker {
   private reap() {
     const cutoff = Date.now() - this.ttlMs;
     for (const id of this.store.expiredSessionIds(cutoff)) {
-      const dirs = this.subs.get(id);
-      if (dirs) {
-        for (const dir of dirs.values()) {
-          for (const sub of dir.values()) sub.resolveNext?.(null);
-        }
-      }
+      this.endSubscribers(id);
       this.subs.delete(id);
       this.store.deleteSession(id);
+      this.ledger.drop(id);
+      this.held.delete(id);
+      this.routing.clear(id);
     }
   }
 }
+
+export type AcceptResult = { ok: true } | { ok: false; reason: "invalid_token" | "invalid_frame" | "relay_busy" | "client_label_required" | "pending_request_limit" | "ambiguous_client" };
 
 export type SubscribeResult =
   | { ok: false; reason: string }
@@ -306,4 +421,14 @@ function sha256Hex(input: string): string {
 function timingSafeEqualHex(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   return timingSafeEqual(Buffer.from(a, "hex"), Buffer.from(b, "hex"));
+}
+
+function label(value: string | undefined): string | undefined {
+  return value === undefined || value.trim() === "" ? undefined : value.length <= 64 ? value : `sha256:${sha256Hex(value)}`;
+}
+
+function budget(value: number | undefined, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid relay queue limit");
+  return value;
 }

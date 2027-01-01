@@ -1,7 +1,7 @@
 import { textResult, errorResult } from "../mcp/server";
 import type { ToolHost } from "../mcp/tool-host";
 import type { JsonObject } from "../mcp/types";
-import type { Bridge } from "./types";
+import type { Bridge, ConfirmBy } from "./types";
 import { wrapToolWithActivity } from "../presence/wrap-tool-with-activity";
 import type { AgentTarget } from "../presence/types";
 import { pushUndoEntry } from "../undo/undo-stack";
@@ -98,6 +98,8 @@ export type FeaturesBridgeOptions = {
    * host `confirm` hook. Checks + define + usage are unaffected.
    */
   pendingMode?: boolean;
+  /** Default agent preserves confirm:true. Human requires the host confirm hook instead. */
+  confirmBy?: ConfirmBy;
   confirm?: (req: { action: string; subject: unknown; groupKey: string }) => Promise<boolean> | boolean;
 };
 
@@ -122,6 +124,7 @@ export function registerFeaturesBridge(host: ToolHost, options: FeaturesBridgeOp
   const { adapter } = options;
   const agent = { ...DEFAULT_AGENT, ...(options.agent ?? {}) };
   const pendingMode = options.pendingMode ?? true;
+  const agentConfirms = (options.confirmBy ?? "agent") === "agent";
   const featuresId = adapter.id ?? "features";
   const disposers: Array<() => void> = [];
 
@@ -172,6 +175,7 @@ export function registerFeaturesBridge(host: ToolHost, options: FeaturesBridgeOp
       const ok = await options.confirm({ action, subject, groupKey });
       return ok ? null : errorResult(`Declined: ${action} ${groupKey} (human did not confirm).`);
     }
+    if (!agentConfirms) return errorResult(`${action} needs a person to confirm it (pendingMode), and this host wired no confirm hook, so it cannot be applied from here.`);
     if (!hasConfirmArg) {
       return errorResult(`${action} is staged (pendingMode). Re-call with confirm:true to apply, or wire a host confirm hook.`);
     }

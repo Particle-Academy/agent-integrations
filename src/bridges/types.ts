@@ -18,3 +18,6 @@ export type BridgeFactory<TOptions> = (
   host: ToolHost,
   options: TOptions,
 ) => Bridge;
+
+/** Who confirms a staged write. Maintenance defaults to agent; choose human to require a host control. */
+export type ConfirmBy = "human" | "agent";
