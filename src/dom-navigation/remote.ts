@@ -119,7 +119,7 @@ function coerceReadout(v: unknown): string | PageReadout {
       ? [{ level: h.level, text: h.text }]
       : [],
   );
-  return { title: str(o.title), headings, text: str(o.text) };
+  return { title: str(o.title), headings, text: str(o.text), ...(o.truncated === true ? { truncated: true } : {}) };
 }
 
 function coerceResult(v: unknown): ActionResult {
@@ -150,7 +150,7 @@ export function createRemoteNavigationAdapter(options: RemoteNavigationAdapterOp
       return { url: str(loc.url), title: str(loc.title) };
     },
     describe: async () => coerceSnapshot(await call("describe")),
-    read: async () => coerceReadout(await call("read")),
+    read: async (limits) => coerceReadout(await (limits === undefined ? call("read") : call("read", limits))),
     visit: async (url) => {
       await call("visit", url);
     },

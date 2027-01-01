@@ -24,6 +24,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   forwarding when full; legacy forwarding keeps working. Pending calls and
   labelled replies survive a reconnect. Duplicate caller ids remain supported.
 
+### Added
+
+- `NavigationBridgeOptions.textLimits` configures page text, labels, titles,
+  headings, URLs, roles, errors and count limits. Cuts report
+  `structuredContent.truncated`; over-budget URLs are omitted. Unicode pairs
+  remain whole. Existing main defaults stay unchanged. The built-in and remote
+  readers use the bridge setting; direct DOM reads retain the 4000-unit default
+  and now report cuts. Custom adapters that ignore read arguments keep working.
+  **Consumer action:** inspect `truncated` and raise the relevant setting when
+  the app needs more text or a longer URL.
+
 ### Fixed
 
 - Corrected multi-instance relay guidance: route every request of a session to

@@ -30,6 +30,8 @@
  * refused the same way. The README's "Off-limits areas" section is the spec.
  */
 import type { OffLimitsArea, PageAction, PageReadout, PageSnapshot } from "../bridges/navigation";
+import { navigationTextLimits, type NavigationTextLimits } from "../bridges/navigation-text";
+import { textPrefix } from "../bridges/text-safety";
 
 /** Elements the walker considers actionable. */
 export const INTERACTIVE =
@@ -664,11 +666,12 @@ export function setNativeValue(el: FieldElement, value: unknown): void {
  * area removed. Structured, so the bridge can render each page-supplied string
  * on its own single line.
  */
-export function readPage(doc: Document = document, options?: OffLimitsOptions): PageReadout {
-  return readFenced(doc, options ? makeFence(options) : DEFAULT_FENCE);
+export function readPage(doc: Document = document, options?: OffLimitsOptions, limits?: Pick<NavigationTextLimits, "text">): PageReadout {
+  return readFenced(doc, options ? makeFence(options) : DEFAULT_FENCE, limits);
 }
 
-function readFenced(doc: Document, fence: Fence): PageReadout {
+function readFenced(doc: Document, fence: Fence, limits?: Pick<NavigationTextLimits, "text">): PageReadout {
+  const max = navigationTextLimits(limits).text;
   const main = doc.querySelector("main") ?? doc.body;
   if (!main) return { title: doc.title, headings: [], text: "" };
   const hide = withFence(fence);
@@ -678,8 +681,8 @@ function readFenced(doc: Document, fence: Fence): PageReadout {
       level: Number(h.tagName.slice(1)),
       text: safeText(h, hide).trim(),
     }));
-  const text = safeText(main, hide).replace(/\s+/g, " ").trim().slice(0, 4000);
-  return { title: doc.title, headings, text };
+  const text = safeText(main, hide).replace(/\s+/g, " ").trim();
+  return { title: doc.title, headings, text: textPrefix(text, max), ...(text.length > max ? { truncated: true } : {}) };
 }
 
 export type DomNavigationAgentOptions = OffLimitsOptions & {
@@ -697,7 +700,7 @@ export type DomNavigationAgentOptions = OffLimitsOptions & {
 export type DomNavigationAgent = {
   getLocation(): { url: string; title: string };
   describe(): PageSnapshot;
-  read(): PageReadout;
+  read(limits?: Pick<NavigationTextLimits, "text">): PageReadout;
   /** Navigate. Only http(s) or same-site paths; deferred a tick so a remote call returns first. */
   visit(url: string): void;
   back(): void;
@@ -791,7 +794,7 @@ export function createDomNavigationAgent(options: DomNavigationAgentOptions = {}
       registry = res.registry;
       return res.snapshot;
     },
-    read: () => readFenced(doc(), fence),
+    read: (limits) => readFenced(doc(), fence, limits),
     visit: (url) => {
       const w = win();
       const target = new URL(String(url), w.location.href);
@@ -877,7 +880,7 @@ export function createDomNavigationAgent(options: DomNavigationAgentOptions = {}
         case "describe":
           return agent.describe();
         case "read":
-          return agent.read();
+          return agent.read(a[0] as Pick<NavigationTextLimits, "text"> | undefined);
         case "visit":
           agent.visit(String(a[0] ?? ""));
           return undefined;

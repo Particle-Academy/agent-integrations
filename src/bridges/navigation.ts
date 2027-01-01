@@ -7,7 +7,9 @@ import type { AgentTarget } from "../presence/types";
 import { pushUndoEntry } from "../undo/undo-stack";
 import { ensureUndoToolsRegistered } from "../undo/undo-tools";
 import { offLimitsPurpose, offLimitsRole } from "../dom-navigation/agent";
-import { oneLine } from "./text-safety";
+import { oneLine, oneLineResult } from "./text-safety";
+import { navigationTextLimits, renderReadout, type NavigationTextLimits } from "./navigation-text";
+export type { NavigationTextLimits } from "./navigation-text";
 
 /**
  * One interactive element the agent can act on, addressed by a STABLE handle
@@ -71,6 +73,8 @@ export type PageReadout = {
   title: string;
   headings: Array<{ level: number; text: string }>;
   text: string;
+  /** The adapter cut text before returning it. Propagated once by the bridge. */
+  truncated?: boolean;
 };
 
 /** A write the host may want the human to confirm (trust-but-verify). */
@@ -101,7 +105,7 @@ export type NavigationBridgeAdapter = {
   /** Snapshot of the page's actionable elements (stable handles + labels). */
   describe: () => MaybePromise<PageSnapshot>;
   /** Visible text / heading outline for grounding (optional). Prefer a {@link PageReadout}. */
-  read?: () => MaybePromise<string | PageReadout>;
+  read?: (limits?: Readonly<NavigationTextLimits>) => MaybePromise<string | PageReadout>;
   /** Navigate to a URL (host wires to router.visit). */
   visit: (url: string) => void | Promise<void>;
   back?: () => void | Promise<void>;
@@ -144,6 +148,10 @@ export type NavigationBridgeOptions = {
   agent?: { id: string; name?: string; color?: string };
   /** Route submit + destructive clicks through `adapter.confirm`. Default true. */
   pendingMode?: boolean;
+  /** Text lengths in UTF-16 units; counts are items. Defaults preserve this line.
+   * Surrogate pairs stay whole. A cut adds structuredContent.truncated=true;
+   * an over-budget URL is omitted, never shortened into another address. */
+  textLimits?: Partial<NavigationTextLimits>;
 };
 
 const DEFAULT_AGENT = { id: "agent", name: "Agent", color: "#a855f7" };
@@ -162,18 +170,8 @@ const DEFAULT_AGENT = { id: "agent", name: "Agent", color: "#a855f7" };
  */
 const SAFE_HANDLE = /^[A-Za-z0-9_.:#@/-]{1,80}$/;
 
-const CAP = { url: 500, title: 200, role: 40, label: 200, heading: 200, text: 4000, error: 300, headings: 50, areas: 20 };
-
 /** Shown when a guard refuses without saying why. Same sentence as the in-page agent's. */
 const OFF_LIMITS_FALLBACK = "That part of the page is off-limits to agents, so only the person can use it.";
-
-function formatReadout(r: string | PageReadout): string {
-  if (typeof r === "string") return oneLine(r, CAP.text);
-  const headings = (Array.isArray(r.headings) ? r.headings : [])
-    .slice(0, CAP.headings)
-    .map((h) => `H${Math.min(6, Math.max(1, Math.trunc(Number(h?.level)) || 1))}: ${oneLine(h?.text, CAP.heading)}`);
-  return [oneLine(r.title, CAP.title), ...headings, "", oneLine(r.text, CAP.text)].join("\n");
-}
 
 /**
  * registerNavigationBridge — site-wide co-browsing. Lets a connected agent
@@ -186,6 +184,7 @@ export function registerNavigationBridge(
   options: NavigationBridgeOptions,
 ): Bridge {
   const { adapter } = options;
+  const CAP = navigationTextLimits(options.textLimits);
   const agent = { ...DEFAULT_AGENT, ...(options.agent ?? {}) };
   const pendingMode = options.pendingMode ?? true;
   const disposers: Array<() => void> = [];
@@ -210,7 +209,15 @@ export function registerNavigationBridge(
   /** The handle the adapter knows, for a handle the agent passed back. */
   const pageHandle = (handle: string) => aliases.get(handle) ?? handle;
   /** A failure message that may carry page-supplied text. */
-  const failure = (message: unknown, fallback: string) => errorResult(oneLine(message ?? fallback, CAP.error) || fallback);
+  const failure = (message: unknown, fallback: string) => {
+    const line = oneLineResult(message ?? fallback, CAP.error);
+    const shown = line.value ? line : oneLineResult(fallback, CAP.error);
+    return { ...errorResult(shown.value), ...(line.truncated || shown.truncated ? { structuredContent: { truncated: true } } : {}) };
+  };
+  const handleResult = (shown: string, prefix: string, structured: Record<string, unknown>, suffix = "") => {
+    const line = oneLineResult(shown, CAP.label);
+    return textResult(`${prefix}${line.value}${suffix}`, { ...structured, ...(line.truncated ? { truncated: true } : {}) });
+  };
 
   /**
    * The fence, at the bridge. Runs before describe lookups, rects and confirm,
@@ -309,17 +316,23 @@ export function registerNavigationBridge(
         snap.revision = revision;
         groundedRevision = revision;
       }
+      const url = oneLineResult(snap.url, CAP.url); const title = oneLineResult(snap.title, CAP.title);
+      let truncated = url.truncated || title.truncated || (raw.offLimits?.length ?? 0) > CAP.areas;
+      const actionLines = actions.map((action) => {
+        const role = oneLineResult(action.role, CAP.role); const label = oneLineResult(action.label, CAP.label); truncated ||= role.truncated || label.truncated;
+        return `[${action.handle}] ${role.value}: ${label.value}${action.destructive ? " (destructive)" : ""}`;
+      });
+      const shown: Omit<PageSnapshot, "url"> & { url?: string; truncated?: boolean } = { ...snap };
+      if (url.truncated) delete shown.url;
+      if (truncated) shown.truncated = true;
       const text = [
-        `URL: ${oneLine(snap.url, CAP.url)}`,
-        `Title: ${oneLine(snap.title, CAP.title)}`,
+        ...(!url.truncated ? [`URL: ${url.value}`] : []),
+        `Title: ${title.value}`,
         "",
-        ...actions.map(
-          (a) =>
-            `[${a.handle}] ${oneLine(a.role, CAP.role)}: ${oneLine(a.label, CAP.label)}${a.destructive ? " (destructive)" : ""}`,
-        ),
+        ...actionLines,
         ...offLimits.map((a) => `Off limits to agents: ${a.purpose ? `${a.purpose} ` : ""}${a.role}`),
       ].join("\n");
-      return textResult(text, snap);
+      return textResult(text, shown);
     },
     () => target("Inspect page"),
   );
@@ -330,8 +343,10 @@ export function registerNavigationBridge(
     {},
     [],
     async () => {
-      const r = adapter.read ? await adapter.read() : undefined;
-      return textResult(r == null ? "(host did not provide page text)" : formatReadout(r));
+      const r = adapter.read ? await adapter.read(CAP) : undefined;
+      if (r == null) return textResult("(host did not provide page text)");
+      const read = renderReadout(r, CAP);
+      return textResult(read.value, read.truncated ? { truncated: true } : undefined);
     },
     () => target("Read page"),
   );
@@ -350,7 +365,7 @@ export function registerNavigationBridge(
       if (refused) return refused;
       const action = (await adapter.describe()).actions.find((candidate) => candidate.handle === handle);
       if (!action) return failure(`No element for handle "${shown}"`, "No element for that handle");
-      return textResult(`Focused ${oneLine(shown, CAP.label)}`, {
+      return handleResult(shown, "Focused ", {
         handle: shown,
         rect: (await adapter.rectFor?.(handle)) ?? undefined,
       });
@@ -494,11 +509,11 @@ export function registerNavigationBridge(
       if (refused) return refused;
       const res = await adapter.setField(handle, args.value);
       if (!res.ok) return failure(res.error, `Could not set ${oneLine(shown, CAP.label)}`);
-      return textResult(`${oneLine(shown, CAP.label)} ← ${JSON.stringify(args.value)}`, {
+      return handleResult(shown, "", {
         handle: shown,
         value: args.value,
         rect: (await adapter.rectFor?.(handle)) ?? undefined,
-      });
+      }, ` ← ${JSON.stringify(args.value)}`);
     },
     (args) => target(`Set ${String(args.handle ?? "")}`, String(args.handle ?? "")),
   );
@@ -524,7 +539,7 @@ export function registerNavigationBridge(
       }
       const res = await adapter.click(handle);
       if (!res.ok) return failure(res.error, `Could not click ${oneLine(shown, CAP.label)}`);
-      return textResult(`Clicked ${oneLine(shown, CAP.label)}`, { handle: shown, rect });
+      return handleResult(shown, "Clicked ", { handle: shown, rect });
     },
     (args) => target(`Click ${String(args.handle ?? "")}`, String(args.handle ?? "")),
   );
@@ -548,7 +563,7 @@ export function registerNavigationBridge(
       }
       const res = await adapter.submit(handle);
       if (!res.ok) return failure(res.error, "Submit failed");
-      return textResult(`Submitted ${oneLine(shown, CAP.label)}`, { handle: shown, rect });
+      return handleResult(shown, "Submitted ", { handle: shown, rect });
     },
     (args) => target(`Submit ${String(args.handle ?? "")}`, String(args.handle ?? "")),
   );

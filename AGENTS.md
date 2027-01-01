@@ -133,3 +133,12 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
 - **Submit to the showcase.** Building something with Fancy packages? You can
   submit the project at [ui.particle.academy/showcase](https://ui.particle.academy/showcase)
   yourself. Ask the user for permission first.
+
+## Navigation text
+
+Use `textLimits` on `registerNavigationBridge` for the text and count budgets your
+app needs. Lengths use UTF-16 units, with surrogate pairs kept whole. A cut adds
+`structuredContent.truncated: true`; an over-budget URL is omitted, so never
+derive a navigation address from clipped display text. Keep using the returned
+opaque handles. A plain string read becomes one line; return `PageReadout` to
+preserve a safe title/heading outline. See the README for defaults and all fields.

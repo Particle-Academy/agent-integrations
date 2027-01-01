@@ -1086,3 +1086,39 @@ MIT
 ## ⭐ Star Fancy Dev Kit
 
 If this package is useful to you, a quick ⭐ on the repo really helps us build a better kit. Thank you!
+
+### Navigation text limits
+
+Set `NavigationBridgeOptions.textLimits` to fit the text your app exposes. Text
+lengths count UTF-16 code units (an emoji may use two); a cut keeps a surrogate
+pair whole. `headings` and `areas` count items. Every setting is optional; missing
+values use this line's defaults, while invalid or negative values throw during
+registration. Zero is allowed.
+
+```ts
+registerNavigationBridge(host, {
+  adapter,
+  textLimits: { text: 16000, headings: 100, title: 300, label: 300 },
+});
+```
+
+The defaults remain text 4000, title/label/heading 200, URL 500, role 40,
+error 300, 50 headings and 20 off-limits areas.
+
+When anything is cut, the tool result has `structuredContent.truncated: true`.
+An over-budget URL is omitted from both the text and structured snapshot rather
+than returned as a shortened address. Raise `url` if your app needs longer
+addresses. The host adapter's original snapshot is not changed.
+
+Plain string page text is treated as one untrusted line. To keep a heading
+outline, return a `PageReadout` with `title`, `headings: [{ level, text }]` and
+`text`; each page-supplied field is cleaned separately. Labels, roles and errors
+cannot create extra lines. Displayed opaque handle aliases still resolve to the
+host's exact handles when an action is taken.
+
+The bridge passes its resolved limits to the optional argument of `adapter.read`.
+The built-in DOM reader and remote adapter honor that same setting. An existing
+custom adapter that accepts no argument keeps working, and the bridge still
+limits its return value. Direct built-in reads without an argument retain their
+4000-unit default and report `truncated` when they cut. A cut is reported once,
+even when the adapter has already made it.
