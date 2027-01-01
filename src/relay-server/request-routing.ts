@@ -169,7 +169,9 @@ export class RequestRouting {
     const state = record.state; const global = this[record.kind]; const local = state[record.kind];
     while (local.count >= this.maxCount || local.bytes + record.bytes > this.maxBytes || global.count >= this.totalCount || global.bytes + record.bytes > this.totalBytes) {
       const localFull = local.count >= this.maxCount || local.bytes + record.bytes > this.maxBytes;
-      const victim = record.kind === "host" ? (localFull ? state.hostOrder : this.hostOrder).first?.value : (localFull ? state.legacy : this.legacy).first?.value;
+      // Only best-effort legacy metadata may be evicted. A strict host's
+      // unanswered approval is as important to keep as a scoped client call.
+      const victim = record.kind === "client" ? (localFull ? state.legacy : this.legacy).first?.value : undefined;
       if (!victim) return false;
       transaction.remove(victim);
     }

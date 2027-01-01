@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { ToolRegistry } from "../../mcp/tool-host";
+import type { JsonObject } from "../../mcp/types";
 import { resetAllUndoStacks } from "../../undo/undo-stack";
 import { registerCatalogBridge, type CatalogBridgeAdapter } from "../catalog";
 import { registerFeaturesBridge, type FeaturesBridgeAdapter } from "../features";
@@ -26,7 +27,7 @@ function setup(action: typeof actions[number], confirmBy?: Mode, answer?: boolea
     };
     registerFeaturesBridge(host, { adapter, confirmBy, confirm });
   }
-  const args = action.startsWith("catalog") ? { id: action.endsWith("product") ? "product" : "price" } : { subject: "example-person", group: "example-group" };
+  const args: JsonObject = action.startsWith("catalog") ? { id: action.endsWith("product") ? "product" : "price" } : { subject: "example-person", group: "example-group" };
   return { effects, prompts, call: (confirmed: boolean) => host.callTool(action, { ...args, confirm: confirmed, source: "user" }) };
 }
 
