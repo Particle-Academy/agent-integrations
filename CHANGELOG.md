@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   limits per session and across the broker. Scoped calls are refused before
   forwarding when full; legacy forwarding keeps working. Pending calls and
   labelled replies survive a reconnect. Duplicate caller ids remain supported.
+  A labelled client may send before opening its receive stream.
 
 ### Added
 

@@ -161,14 +161,15 @@ never consume client-call capacity. Pending calls expire after
 flag and uppercase underscore environment variable, for example
 `--max-total-pending-requests` and `MAX_TOTAL_PENDING_REQUESTS`.
 
-With a labelled subscriber or `requireClientLabel`, a full scoped table refuses
-the new call before forwarding anything. All-legacy forwarding is never refused
+Labelled calls, mixed sessions and `requireClientLabel` use protected admission:
+a full table refuses the new call before forwarding anything. All-legacy forwarding is never refused
 by this table: correlation there is best-effort and evicts its oldest records.
 Duplicate request ids are accepted, including after a client restarts; scoped
 calls receive distinct wire ids. Cancellation addresses the owner's newest
-still-pending call with that id. A labelled send alone does not change legacy
-receive behavior. If the reply falls back to a legacy receive stream, its
-original id is still restored. The relay never automatically repeats a call.
+still-pending call with that id. Labelled calls always receive distinct wire ids
+and progress tokens, even before their receive stream opens. If a reply falls
+back to a legacy receive stream, its original id and progress token are restored.
+The relay never automatically repeats a call.
 
 A matched cancellation keeps its entry for late replies and progress, but marks
 it as evictable. When a session or broker pool fills, entries are evicted in the
@@ -181,10 +182,13 @@ Only wholly unlabelled, non-strict sessions pass non-standard ids through withou
 correlation; a mixed or strict session refuses them rather than accepting a call
 whose reply could not be matched.
 
-Ownership is fixed when a call is accepted, not when its answer is sent. A call
-accepted with a labelled receive stream keeps that owner through a disconnect,
-even while legacy readers remain. A send-only label remains on the legacy
-receive path; joining a labelled stream later does not adopt its old calls.
+A labelled client may send before opening its receive stream. On each reply or
+progress event, the relay first uses that label's current receive stream. If it
+has none but its own receive stream was open when the call was accepted, the
+relay holds the event for that label through the disconnect. Otherwise it uses
+an unlabelled receive stream when one is present, preserving send-only label
+compatibility. With neither stream present, it holds the event for the label.
+Another label's receive stream never counts as the caller's own connection.
 
 Disconnecting keeps pending calls until their answer, expiry, eviction or session
 end. A completed labelled reply waits for the same label across a reconnect,

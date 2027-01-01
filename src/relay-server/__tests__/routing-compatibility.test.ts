@@ -58,18 +58,19 @@ describe("published relay compatibility", () => {
     expect(again.frames).toEqual([{ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "p", progress: 1 } }, { jsonrpc: "2.0", id: 1, result: "kept" }]);
   });
 
-  it("keeps a send-only label compatible when the legacy receive stream opens after the answer", async () => {
-    const { reader, send, reply } = setup(); const page = reader("inbound"); send(1, "send-only"); await turn(); reply(calls(page.frames)[0]!.id, "legacy");
-    const legacy = reader("outbound"); await turn(); expect(legacy.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: "legacy" }]);
+  it("holds a labelled startup answer for its label when no reader is present", async () => {
+    const { reader, send, reply } = setup(); const page = reader("inbound"); send(1, "send-only"); await turn(); reply(calls(page.frames)[0]!.id, "held");
+    const legacy = reader("outbound"); const owner = reader("outbound", "send-only"); await turn();
+    expect(legacy.frames).toEqual([]); expect(owner.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: "held" }]);
   });
 
-  it("does not retarget a send-only label's pending legacy answer to a later labelled stream", async () => {
+  it("prefers the caller's labelled stream when it opens before the pending answer", async () => {
     const { reader, send, reply } = setup(); const page = reader("inbound"); const legacy = reader("outbound"); send(1, "first"); await turn();
-    const later = reader("outbound", "first"); reply(calls(page.frames)[0]!.id, "legacy"); await turn();
-    expect(legacy.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: "legacy" }]); expect(later.frames).toEqual([]);
+    const later = reader("outbound", "first"); reply(calls(page.frames)[0]!.id, "labelled"); await turn();
+    expect(legacy.frames).toEqual([]); expect(later.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: "labelled" }]);
   });
 
-  it("keeps duplicate unscoped callers on the legacy bus when a labelled reader joins later", async () => {
+  it("keeps duplicate labelled startup calls compatible with legacy readers when only another label joins", async () => {
     const { reader, send, reply } = setup(); const page = reader("inbound"); const legacy = reader("outbound"); send(1, "first"); send(1, "second"); await turn();
     const later = reader("outbound", "observer"); for (const [index, call] of calls(page.frames).entries()) reply(call.id, index); await turn();
     expect(legacy.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: 0 }, { jsonrpc: "2.0", id: 1, result: 1 }]); expect(later.frames).toEqual([]);
@@ -88,9 +89,9 @@ describe("published relay compatibility", () => {
     await turn(); expect(legacy.frames).toEqual([JSON.parse(raw), JSON.parse(raw)]);
   });
 
-  it.each([undefined, "send-only"])("F: never limits an all-legacy session's unanswered calls (%s)", (client) => {
+  it("F: never limits an unlabelled legacy session's unanswered calls", () => {
     const { reader, send } = setup(); reader("inbound"); reader("outbound");
-    for (let i = 0; i < 1005; i++) expect(send(i, client)).toEqual({ ok: true });
+    for (let i = 0; i < 1005; i++) expect(send(i)).toEqual({ ok: true });
   });
 
   it("G: one legacy session cannot take another session's pending capacity", () => {

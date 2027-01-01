@@ -302,7 +302,8 @@ export class RelayBroker {
 
     if (direction === "inbound") {
       if (this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
-      const plan = this.routing.inbound(id, payload, client, this.requireClientLabel || this.anyIdentifiedSubscriber(id), this.requireClientLabel);
+      const ownerConnected = client !== undefined && [...(this.subs.get(id)?.get("outbound")?.values() ?? [])].some((sub) => sub.client === client);
+      const plan = this.routing.inbound(id, payload, client, this.requireClientLabel || this.anyIdentifiedSubscriber(id), this.requireClientLabel, ownerConnected);
       if (!plan.ok) return plan;
       if (plan.value !== null && !this.fanOut(id, "inbound", plan.value)) { plan.rollback(); return { ok: false, reason: "relay_busy" }; }
       plan.commit();
