@@ -49,6 +49,38 @@ describe("published relay compatibility", () => {
     expect(client.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: "answer" }]);
   });
 
+  it("keeps a scoped reply and progress for its owner while a legacy reader remains during reconnect", async () => {
+    const { broker, reader, reply } = setup(); const page = reader("inbound"); const legacy = reader("outbound"); const client = reader("outbound", "first");
+    broker.accept("example-session", TOKEN, "inbound", JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { _meta: { progressToken: "p" } } }), { client: "first" }); await turn();
+    const call = calls(page.frames)[0]! as Frame & { params: { _meta: { progressToken: string } } }; client.close(); await turn();
+    broker.accept("example-session", TOKEN, "outbound", JSON.stringify({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: call.params._meta.progressToken, progress: 1 } })); reply(call.id, "kept");
+    const again = reader("outbound", "first"); await turn(); expect(legacy.frames).toEqual([]);
+    expect(again.frames).toEqual([{ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: "p", progress: 1 } }, { jsonrpc: "2.0", id: 1, result: "kept" }]);
+  });
+
+  it("keeps the maintenance no-reader drop for a send-only label's legacy answer", async () => {
+    const { broker, reader, send, reply } = setup(); const page = reader("inbound"); send(1, "send-only"); await turn(); reply(calls(page.frames)[0]!.id, "legacy");
+    const legacy = reader("outbound"); await turn(); expect(legacy.frames).toEqual([]); expect(broker.queuedBytes).toBe(0);
+  });
+
+  it("does not retarget a send-only label's pending legacy answer to a later labelled stream", async () => {
+    const { reader, send, reply } = setup(); const page = reader("inbound"); const legacy = reader("outbound"); send(1, "first"); await turn();
+    const later = reader("outbound", "first"); reply(calls(page.frames)[0]!.id, "legacy"); await turn();
+    expect(legacy.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: "legacy" }]); expect(later.frames).toEqual([]);
+  });
+
+  it("keeps duplicate unscoped callers on the legacy bus when a labelled reader joins later", async () => {
+    const { reader, send, reply } = setup(); const page = reader("inbound"); const legacy = reader("outbound"); send(1, "first"); send(1, "second"); await turn();
+    const later = reader("outbound", "observer"); for (const [index, call] of calls(page.frames).entries()) reply(call.id, index); await turn();
+    expect(legacy.frames).toEqual([{ jsonrpc: "2.0", id: 1, result: 0 }, { jsonrpc: "2.0", id: 1, result: 1 }]); expect(later.frames).toEqual([]);
+  });
+
+  it("keeps the original caller's cancellation lookup separate from its legacy reply destination", async () => {
+    const { broker, reader, send } = setup(); const page = reader("inbound"); reader("outbound"); send(1, "first"); await turn(); reader("outbound", "observer");
+    broker.accept("example-session", TOKEN, "inbound", JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } }), { client: "first" }); await turn();
+    expect(page.frames.find((frame) => frame.method === "notifications/cancelled")).toEqual({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: calls(page.frames)[0]!.id } });
+  });
+
   it("E: never refuses an all-legacy host's repeated request id", async () => {
     const { broker, reader } = setup(); const legacy = reader("outbound");
     const raw = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" });

@@ -17,6 +17,10 @@ A security patch for the 0.4 line.
 
 ### Security
 
+- Page text, labels and errors are bounded and rendered without page-authored
+  line framing. Existing opaque handles keep working through display aliases.
+  **Consumer action:** set `textLimits` for the app and use `PageReadout` for a
+  heading outline instead of relying on line breaks in a plain string.
 - Relay replies, batches, cancellation and progress keep client request ids
   separate. Update the relay first, then clients; enable `requireClientLabel`
   only after all clients send labels. Labels are routing, not authentication:
@@ -26,6 +30,17 @@ A security patch for the 0.4 line.
 - Staging bridges can require human confirmation with `confirmBy: "human"`.
   The maintenance default remains `"agent"`; apps using staging should choose
   human confirmation and call the bridge's host confirmation API themselves.
+
+### Added
+
+- `NavigationBridgeOptions.textLimits` configures page text, labels, titles,
+  headings, URLs, roles, errors and count limits. Cuts report
+  `structuredContent.truncated`; over-budget URLs are omitted. Unicode pairs
+  remain whole. Maintenance defaults allow 262144 text units and 512 headings,
+  with 1024-unit titles/labels and 8192-unit URLs. Set limits for the app; return
+  `PageReadout` when the agent needs a heading outline.
+  **Consumer action:** inspect `truncated` and raise the relevant setting when
+  the app needs more text or a longer URL.
 
 ### Fixed
 

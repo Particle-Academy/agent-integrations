@@ -300,3 +300,37 @@ pending calls survive reconnects. See [routing and limits](./docs/relay-protocol
 
 Session queues and correlation live in one process even with a shared metadata
 `Store`. Use session affinity for every request of a session across instances.
+
+### Navigation text limits
+
+Set `NavigationBridgeOptions.textLimits` to fit the text your app exposes. Text
+lengths count UTF-16 code units (an emoji may use two); a cut keeps a surrogate
+pair whole. `headings` and `areas` count items. Every setting is optional; missing
+values use this line's defaults, while invalid or negative values throw during
+registration. Zero is allowed.
+
+```ts
+registerNavigationBridge(host, {
+  adapter,
+  textLimits: { text: 16000, headings: 100, title: 300, label: 300 },
+});
+```
+
+Maintenance defaults are text 262144, title/label/heading 1024, URL 8192, role
+40, error 300 and 512 headings. The `areas` setting is retained for compatibility
+with the main line; this maintenance bridge has no off-limits-area readout.
+
+When anything is cut, the tool result has `structuredContent.truncated: true`.
+An over-budget URL is omitted from both the text and structured snapshot rather
+than returned as a shortened address. Raise `url` if your app needs longer
+addresses. The host adapter's original snapshot is not changed.
+
+Plain string page text is treated as one untrusted line. To keep a heading
+outline, return a `PageReadout` with `title`, `headings: [{ level, text }]` and
+`text`; each page-supplied field is cleaned separately. Labels, roles and errors
+cannot create extra lines. Displayed opaque handle aliases still resolve to the
+host's exact handles when an action is taken.
+
+An existing custom adapter that accepts no read argument keeps working. The
+bridge passes its resolved limits as an optional read argument for adapters that
+want to use them; it still limits whatever text comes back.

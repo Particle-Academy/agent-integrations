@@ -34,3 +34,12 @@ The existing SSE and query-token authentication stay in place.
 Every request of a session must reach one broker process. A shared session
 `Store` shares metadata only, not queues or request routing. Use session affinity
 when running several instances.
+
+## Navigation text
+
+Use `textLimits` on `registerNavigationBridge` for the text and count budgets your
+app needs. Lengths use UTF-16 units, with surrogate pairs kept whole. A cut adds
+`structuredContent.truncated: true`; an over-budget URL is omitted, so never
+derive a navigation address from clipped display text. Keep using the returned
+opaque handles. A plain string read becomes one line; return `PageReadout` to
+preserve a safe title/heading outline. See the README for defaults and all fields.

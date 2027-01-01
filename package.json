@@ -439,7 +439,8 @@
     "vitest": "^3.0.0"
   },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "tag": "0.4-maintenance"
   },
   "license": "MIT",
   "sideEffects": [

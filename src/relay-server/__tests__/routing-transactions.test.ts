@@ -45,7 +45,7 @@ describe("routing transactions", () => {
     const routing = new RequestRouting({ maxPendingRequests: 1 }); request(routing, 1, "first", false); const bytes = routing.bytes;
     const plan = accepted(routing.inbound("session", call(2), "second", true)); plan.rollback(); expect(routing.bytes).toBe(bytes);
     const reply = accepted(routing.outbound("session", JSON.stringify({ jsonrpc: "2.0", id: 1, result: "kept" }), clients, false));
-    expect(reply.value).toEqual([{ to: "label:first", payload: JSON.stringify({ jsonrpc: "2.0", id: 1, result: "kept" }) }]);
+    expect(reply.value).toEqual([{ to: "legacy", payload: JSON.stringify({ jsonrpc: "2.0", id: 1, result: "kept" }) }]);
     reply.commit(); expect(routing.bytes).toBe(0);
   });
 

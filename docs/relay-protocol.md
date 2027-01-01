@@ -91,6 +91,22 @@ still-pending call with that id. A labelled send alone does not change legacy
 receive behavior. If the reply falls back to a legacy receive stream, its
 original id is still restored. The relay never automatically repeats a call.
 
+A matched cancellation keeps its entry for late replies and progress, but marks
+it as evictable. When a session or broker pool fills, entries are evicted in the
+order they were cancelled, before best-effort legacy metadata. A cancellation
+that cannot be forwarded rolls back its mark too. Uncancelled scoped calls and
+strict host approvals are never evicted to admit another call. A recorded
+cancellation still uses its wire id after the sender's receive stream drops.
+
+Only wholly unlabelled, non-strict sessions pass non-standard ids through without
+correlation; a mixed or strict session refuses them rather than accepting a call
+whose reply could not be matched.
+
+Ownership is fixed when a call is accepted, not when its answer is sent. A call
+accepted with a labelled receive stream keeps that owner through a disconnect,
+even while legacy readers remain. A send-only label remains on the legacy
+receive path; joining a labelled stream later does not adopt its old calls.
+
 Disconnecting keeps pending calls until their answer, expiry, eviction or session
 end. A completed labelled reply waits for the same label across a reconnect,
 subject to the queue limits. Use the same label when reconnecting. Do not repeat

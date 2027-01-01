@@ -6,6 +6,10 @@ import { wrapToolWithActivity } from "../presence/wrap-tool-with-activity";
 import type { AgentTarget } from "../presence/types";
 import { pushUndoEntry } from "../undo/undo-stack";
 import { ensureUndoToolsRegistered } from "../undo/undo-tools";
+import { oneLine, oneLineResult } from "./text-safety";
+import { navigationTextLimits, renderReadout, type NavigationReadout, type NavigationTextLimits } from "./navigation-text";
+export type { NavigationTextLimits } from "./navigation-text";
+export type PageReadout = NavigationReadout;
 
 /**
  * One interactive element the agent can act on, addressed by a STABLE handle
@@ -57,7 +61,7 @@ export type NavigationBridgeAdapter = {
   /** Snapshot of the page's actionable elements (stable handles + labels). */
   describe: () => PageSnapshot;
   /** Visible text / heading outline for grounding (optional). */
-  read?: () => string;
+  read?: (limits?: Readonly<NavigationTextLimits>) => string | PageReadout;
   /** Navigate to a URL (host wires to router.visit). */
   visit: (url: string) => void | Promise<void>;
   back?: () => void | Promise<void>;
@@ -91,9 +95,14 @@ export type NavigationBridgeOptions = {
   agent?: { id: string; name?: string; color?: string };
   /** Route submit + destructive clicks through `adapter.confirm`. Default true. */
   pendingMode?: boolean;
+  /** Text lengths in UTF-16 units; counts are items. Missing values use this
+   * line's defaults. Surrogate pairs stay whole. A cut is reported once as
+   * structuredContent.truncated=true; an over-budget URL is omitted. */
+  textLimits?: Partial<NavigationTextLimits>;
 };
 
 const DEFAULT_AGENT = { id: "agent", name: "Agent", color: "#a855f7" };
+const SAFE_HANDLE = /^[A-Za-z0-9_.:#@/-]{1,80}$/;
 
 /**
  * registerNavigationBridge — site-wide co-browsing. Lets a connected agent
@@ -106,10 +115,21 @@ export function registerNavigationBridge(
   options: NavigationBridgeOptions,
 ): Bridge {
   const { adapter } = options;
+  const CAP = navigationTextLimits(options.textLimits);
   const agent = { ...DEFAULT_AGENT, ...(options.agent ?? {}) };
   const pendingMode = options.pendingMode ?? true;
   const disposers: Array<() => void> = [];
   let groundedRevision: number | null = null;
+  let aliases = new Map<string, string>();
+  const pageHandle = (shown: string) => aliases.get(shown) ?? shown;
+  const failure = (message: unknown, fallback: string) => {
+    const line = oneLineResult(message ?? fallback, CAP.error); const shown = line.value ? line : oneLineResult(fallback, CAP.error);
+    return { ...errorResult(shown.value), ...(line.truncated || shown.truncated ? { structuredContent: { truncated: true } } : {}) };
+  };
+  const handleResult = (shown: string, prefix: string, structured: Record<string, unknown>, suffix = "") => {
+    const line = oneLineResult(shown, CAP.label);
+    return textResult(`${prefix}${line.value}${suffix}`, { ...structured, ...(line.truncated ? { truncated: true } : {}) });
+  };
 
   const staleIntent = () => {
     const current = adapter.getRevision?.();
@@ -143,7 +163,7 @@ export function registerNavigationBridge(
       try {
         return await handler(args);
       } catch (e) {
-        return errorResult(e instanceof Error ? e.message : String(e));
+        return failure(e instanceof Error ? e.message : String(e), `${name} failed`);
       }
     };
     const final = activity
@@ -175,19 +195,31 @@ export function registerNavigationBridge(
     {},
     [],
     () => {
-      const snap = adapter.describe();
+      const raw = adapter.describe(); const next = new Map<string, string>();
+      const actions = (Array.isArray(raw.actions) ? raw.actions : []).map((action) => {
+        const handle = String(action.handle ?? ""); if (SAFE_HANDLE.test(handle)) return action;
+        const alias = `~${next.size}`; next.set(alias, handle); return { ...action, handle: alias };
+      });
+      aliases = next; const snap: PageSnapshot = { ...raw, actions };
       const revision = adapter.getRevision?.();
       if (revision !== undefined) {
         snap.revision = revision;
         groundedRevision = revision;
       }
+      const url = oneLineResult(snap.url, CAP.url); const title = oneLineResult(snap.title, CAP.title); let truncated = url.truncated || title.truncated;
+      const actionLines = actions.map((action) => {
+        const role = oneLineResult(action.role, CAP.role); const label = oneLineResult(action.label, CAP.label); truncated ||= role.truncated || label.truncated;
+        return `[${action.handle}] ${role.value}: ${label.value}${action.destructive ? " (destructive)" : ""}`;
+      });
+      const shown: Omit<PageSnapshot, "url"> & { url?: string; truncated?: boolean } = { ...snap };
+      if (url.truncated) delete shown.url; if (truncated) shown.truncated = true;
       const text = [
-        `URL: ${snap.url}`,
-        `Title: ${snap.title}`,
+        ...(!url.truncated ? [`URL: ${url.value}`] : []),
+        `Title: ${title.value}`,
         "",
-        ...snap.actions.map((a) => `[${a.handle}] ${a.role}: ${a.label}${a.destructive ? " (destructive)" : ""}`),
+        ...actionLines,
       ].join("\n");
-      return textResult(text, snap);
+      return textResult(text, shown);
     },
     () => target("Inspect page"),
   );
@@ -197,7 +229,11 @@ export function registerNavigationBridge(
     "Read the page's visible text / heading outline for grounding.",
     {},
     [],
-    () => textResult(adapter.read ? adapter.read() : "(host did not provide page text)"),
+    () => {
+      if (!adapter.read) return textResult("(host did not provide page text)");
+      const read = renderReadout(adapter.read(CAP), CAP);
+      return textResult(read.value, read.truncated ? { truncated: true } : undefined);
+    },
     () => target("Read page"),
   );
 
@@ -209,11 +245,11 @@ export function registerNavigationBridge(
     (args) => {
       const stale = staleIntent();
       if (stale) return stale;
-      const handle = String(args.handle ?? "");
+      const shown = String(args.handle ?? ""); const handle = pageHandle(shown);
       const action = adapter.describe().actions.find((candidate) => candidate.handle === handle);
-      if (!action) return errorResult(`No element for handle "${handle}"`);
-      return textResult(`Focused ${handle}`, {
-        handle,
+      if (!action) return failure(`No element for handle "${shown}"`, "No element for that handle");
+      return handleResult(shown, "Focused ", {
+        handle: shown,
         rect: adapter.rectFor?.(handle) ?? undefined,
       });
     },
@@ -304,13 +340,13 @@ export function registerNavigationBridge(
     (args) => {
       const stale = staleIntent();
       if (stale) return stale;
-      const handle = typeof args.handle === "string" ? args.handle : undefined;
+      const shown = typeof args.handle === "string" ? args.handle : undefined; const handle = shown === undefined ? undefined : pageHandle(shown);
       adapter.scrollTo({
         handle,
         x: typeof args.x === "number" ? args.x : undefined,
         y: typeof args.y === "number" ? args.y : undefined,
       });
-      return textResult("Scrolled", handle ? { handle, rect: adapter.rectFor?.(handle) ?? undefined } : undefined);
+      return textResult("Scrolled", handle ? { handle: shown, rect: adapter.rectFor?.(handle) ?? undefined } : undefined);
     },
     () => target("Scroll"),
   );
@@ -342,10 +378,10 @@ export function registerNavigationBridge(
     (args) => {
       const stale = staleIntent();
       if (stale) return stale;
-      const handle = String(args.handle ?? "");
+      const shown = String(args.handle ?? ""); const handle = pageHandle(shown);
       const res = adapter.setField(handle, args.value);
-      if (!res.ok) return errorResult(res.error ?? `Could not set ${handle}`);
-      return textResult(`${handle} ← ${JSON.stringify(args.value)}`, { handle, value: args.value, rect: adapter.rectFor?.(handle) ?? undefined });
+      if (!res.ok) return failure(res.error, `Could not set ${oneLine(shown, CAP.label)}`);
+      return handleResult(shown, "", { handle: shown, value: args.value, rect: adapter.rectFor?.(handle) ?? undefined }, ` ← ${JSON.stringify(args.value)}`);
     },
     (args) => target(`Set ${String(args.handle ?? "")}`, String(args.handle ?? "")),
   );
@@ -358,7 +394,7 @@ export function registerNavigationBridge(
     async (args) => {
       const stale = staleIntent();
       if (stale) return stale;
-      const handle = String(args.handle ?? "");
+      const shown = String(args.handle ?? ""); const handle = pageHandle(shown);
       const action = adapter.describe().actions.find((a) => a.handle === handle);
       const rect = adapter.rectFor?.(handle) ?? undefined; // capture before the click may navigate away
       if (pendingMode && action?.destructive && adapter.confirm) {
@@ -366,8 +402,8 @@ export function registerNavigationBridge(
         if (!ok) return errorResult("Declined by user");
       }
       const res = adapter.click(handle);
-      if (!res.ok) return errorResult(res.error ?? `Could not click ${handle}`);
-      return textResult(`Clicked ${handle}`, { handle, rect });
+      if (!res.ok) return failure(res.error, `Could not click ${oneLine(shown, CAP.label)}`);
+      return handleResult(shown, "Clicked ", { handle: shown, rect });
     },
     (args) => target(`Click ${String(args.handle ?? "")}`, String(args.handle ?? "")),
   );
@@ -380,15 +416,15 @@ export function registerNavigationBridge(
     async (args) => {
       const stale = staleIntent();
       if (stale) return stale;
-      const handle = String(args.handle ?? "");
+      const shown = String(args.handle ?? ""); const handle = pageHandle(shown);
       const rect = adapter.rectFor?.(handle) ?? undefined; // capture before the submit navigates
       if (pendingMode && adapter.confirm) {
         const ok = await adapter.confirm({ action: "submit", handle, label: handle });
         if (!ok) return errorResult("Declined by user");
       }
       const res = await adapter.submit(handle);
-      if (!res.ok) return errorResult(res.error ?? "Submit failed");
-      return textResult(`Submitted ${handle}`, { handle, rect });
+      if (!res.ok) return failure(res.error, "Submit failed");
+      return handleResult(shown, "Submitted ", { handle: shown, rect });
     },
     (args) => target(`Submit ${String(args.handle ?? "")}`, String(args.handle ?? "")),
   );

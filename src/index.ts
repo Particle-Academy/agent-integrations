@@ -138,6 +138,8 @@ export {
   registerNavigationBridge,
   type NavigationBridgeAdapter,
   type NavigationBridgeOptions,
+  type NavigationTextLimits,
+  type PageReadout,
   type PageAction,
   type PageSnapshot,
   type NavigationConfirmRequest,

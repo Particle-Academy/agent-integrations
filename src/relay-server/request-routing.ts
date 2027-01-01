@@ -17,11 +17,11 @@ type Kind = "client" | "host";
 type Owner = string | null;
 type Counter = { count: number; bytes: number };
 type Indexes = { wire: Map<string, Records>; progress: Map<string, Records>; owners: Map<Owner, Map<string, Records>> };
-type SessionState = { id: string; all: Records; legacy: Records; clientOrder: Records; hostOrder: Records; client: Counter; host: Counter; clientIndexes: Indexes; hostIndexes: Indexes };
+type SessionState = { id: string; all: Records; legacy: Records; cancelled: Record<Kind, Records>; clientOrder: Records; hostOrder: Records; client: Counter; host: Counter; clientIndexes: Indexes; hostIndexes: Indexes };
 type Pending = {
   state: SessionState; kind: Kind; owner: Owner; original: string; originalKey: string; wire: string; wireKey: string;
   progress?: string; progressKey?: string; wireProgress?: string; wireProgressKey?: string;
-  batch: boolean; legacy: boolean; expires: number; bytes: number; links: Link[]; live: boolean;
+  batch: boolean; legacy: boolean; expires: number; bytes: number; links: Link[]; cancelled?: Link[]; live: boolean;
 };
 type Link = { value: Pending; list: Records; previous?: Link; next?: Link };
 
@@ -41,15 +41,16 @@ class Records {
     node.previous = previous; node.next = next;
     if (previous) previous.next = node; else this.first = node;
     if (next) next.previous = node; else this.last = node;
-    this.size++; this.owners.set(node.value.owner, (this.owners.get(node.value.owner) ?? 0) + 1);
+    const owner = recipient(node.value);
+    this.size++; this.owners.set(owner, (this.owners.get(owner) ?? 0) + 1);
   }
   remove(node: Link): () => void {
     const { previous, next } = node;
     if (previous) previous.next = next; else this.first = next;
     if (next) next.previous = previous; else this.last = previous;
     this.size--;
-    const count = this.owners.get(node.value.owner)! - 1;
-    if (count === 0) this.owners.delete(node.value.owner); else this.owners.set(node.value.owner, count);
+    const owner = recipient(node.value); const count = this.owners.get(owner)! - 1;
+    if (count === 0) this.owners.delete(owner); else this.owners.set(owner, count);
     if (this.size === 0) this.empty();
     return () => this.insert(node, previous, next);
   }
@@ -60,6 +61,11 @@ type Failure = { ok: false; reason: "pending_request_limit" | "invalid_frame" | 
 type Plan<T> = { ok: true; value: T; commit: () => void; rollback: () => void } | Failure;
 type Edit = { span: Span; value: string };
 export const ownerKey = (client: string | undefined): string => client === undefined ? "legacy" : `label:${client}`;
+// Accepted scope fixes the reply destination. A later receive connection cannot
+// adopt a legacy call, and a legacy reader cannot adopt a disconnected owner.
+function recipient(record: Pending): Owner {
+  return record.kind === "client" && record.legacy ? ownerKey(undefined) : record.owner;
+}
 const setting = (value: number | undefined, fallback: number) => {
   if (value === undefined) return fallback;
   if (!Number.isSafeInteger(value) || value < 0) throw new Error("Invalid pending request limit");
@@ -70,6 +76,14 @@ const indexes = (): Indexes => ({ wire: new Map(), progress: new Map(), owners: 
 // Copy tokens without retaining a slice of a much larger request body. UTF-16
 // preserves even a lone surrogate in a caller-supplied string id.
 const own = (raw: string) => Buffer.from(raw, "utf16le").toString("utf16le");
+const validId = (raw: string | undefined) => raw === undefined || raw === "null" || raw[0] === '"' || raw[0] === "-" || (raw[0]! >= "0" && raw[0]! <= "9");
+function invalidIds(frame: RpcFrame, method: string | undefined): boolean {
+  if (!validId(field(frame, "id"))) return true;
+  const token = method === "notifications/cancelled" ? nested(frame, "params", "requestId")
+    : method === "notifications/progress" ? nested(frame, "params", "progressToken")
+      : method !== undefined && field(frame, "id") !== undefined ? nested(frame, "params", "_meta", "progressToken") : undefined;
+  return token !== undefined && !validId(frame.raw.slice(token.start, token.end));
+}
 
 export class RequestRouting {
   private readonly sessions = new Map<string, SessionState>();
@@ -77,6 +91,7 @@ export class RequestRouting {
   private readonly legacy = new Records();
   private readonly clientOrder = new Records();
   private readonly hostOrder = new Records();
+  private readonly cancelled = { client: new Records(), host: new Records() };
   private readonly client = counter();
   private readonly host = counter();
   private readonly maxCount: number;
@@ -105,7 +120,7 @@ export class RequestRouting {
     while (this.order.first && this.order.first.value.expires <= now) this.detach(this.order.first.value);
   }
   private state(id: string): SessionState {
-    return this.sessions.get(id) ?? { id, all: new Records(), legacy: new Records(), clientOrder: new Records(), hostOrder: new Records(), client: counter(), host: counter(), clientIndexes: indexes(), hostIndexes: indexes() };
+    return this.sessions.get(id) ?? { id, all: new Records(), legacy: new Records(), cancelled: { client: new Records(), host: new Records() }, clientOrder: new Records(), hostOrder: new Records(), client: counter(), host: counter(), clientIndexes: indexes(), hostIndexes: indexes() };
   }
   private bucket(index: Map<string, Records>, key: string): Records {
     let records = index.get(key);
@@ -132,7 +147,7 @@ export class RequestRouting {
   }
   private detach(record: Pending): () => void {
     if (!record.live) return () => {};
-    const restores = record.links.map((link) => link.list.remove(link)); record.live = false;
+    const restores = [...record.links, ...(record.cancelled ?? [])].map((link) => link.list.remove(link)); record.live = false;
     for (const count of [this[record.kind], record.state[record.kind]]) { count.count--; count.bytes -= record.bytes; }
     if (record.state.all.size === 0) this.sessions.delete(record.state.id);
     return () => {
@@ -141,12 +156,18 @@ export class RequestRouting {
       this.sessions.set(record.state.id, record.state);
     };
   }
+  private cancel(record: Pending): () => void {
+    if (record.cancelled) return () => {};
+    record.cancelled = [this.cancelled[record.kind].append(record), record.state.cancelled[record.kind].append(record)];
+    return () => { for (const link of record.cancelled!) link.list.remove(link); record.cancelled = undefined; };
+  }
   private transaction() {
     const undo: (() => void)[] = []; const expiry = this.lastExpiry;
     const rollback = () => { for (let i = undo.length - 1; i >= 0; i--) undo[i]!(); undo.length = 0; this.lastExpiry = expiry; };
     return {
       add: (record: Pending) => { this.attach(record); undo.push(() => { this.detach(record); }); },
       remove: (record: Pending) => { undo.push(this.detach(record)); },
+      cancel: (record: Pending) => { undo.push(this.cancel(record)); },
       fail: (reason: Failure["reason"]): Failure => { rollback(); return { ok: false, reason }; },
       result: <T>(value: T): Plan<T> => ({ ok: true, value, commit: () => { undo.length = 0; }, rollback }),
     };
@@ -169,9 +190,11 @@ export class RequestRouting {
     const state = record.state; const global = this[record.kind]; const local = state[record.kind];
     while (local.count >= this.maxCount || local.bytes + record.bytes > this.maxBytes || global.count >= this.totalCount || global.bytes + record.bytes > this.totalBytes) {
       const localFull = local.count >= this.maxCount || local.bytes + record.bytes > this.maxBytes;
-      // Only best-effort legacy metadata may be evicted. A strict host's
-      // unanswered approval is as important to keep as a scoped client call.
-      const victim = record.kind === "client" ? (localFull ? state.legacy : this.legacy).first?.value : undefined;
+      // Cancelled entries keep late replies private until their room is needed.
+      // Evict the oldest cancellation first, then best-effort legacy metadata.
+      // Never evict an unanswered strict host approval or scoped client call.
+      const victim = (localFull ? state.cancelled[record.kind] : this.cancelled[record.kind]).first?.value
+        ?? (record.kind === "client" ? (localFull ? state.legacy : this.legacy).first?.value : undefined);
       if (!victim) return false;
       transaction.remove(victim);
     }
@@ -195,6 +218,10 @@ export class RequestRouting {
         count++; const id = field(frame, "id"); const rawMethod = field(frame, "method");
         const value: unknown = rawMethod === undefined ? undefined : JSON.parse(rawMethod); const method = typeof value === "string" ? value : undefined;
         const edits: Edit[] = [];
+        if (invalidIds(frame, method)) {
+          if (client !== undefined || scoped || strict) return transaction.fail("invalid_frame");
+          output.push(frame.raw); continue; // Preserve legacy wire behavior, without correlation.
+        }
         if (method !== undefined && id !== undefined) {
           const record = this.make(state, frame, owner, "client", parsed.batch, scoped, !scoped);
           if (!this.admit(record, transaction) && scoped) return transaction.fail("pending_request_limit");
@@ -202,11 +229,15 @@ export class RequestRouting {
             edits.push({ span: frame.fields.get("id")!, value: record.wire });
             const progress = nested(frame, "params", "_meta", "progressToken"); if (progress) edits.push({ span: progress, value: record.wireProgress! });
           }
-        } else if (method === "notifications/cancelled" && scoped) {
+        } else if (method === "notifications/cancelled") {
           const span = nested(frame, "params", "requestId");
-          const record = span ? this.caller(state, "client", owner, `id:${idKey(frame.raw.slice(span.start, span.end))}`) : undefined;
-          if (!span || !record) { unchanged = false; continue; }
-          edits.push({ span, value: record.wire });
+          const key = span ? `id:${idKey(frame.raw.slice(span.start, span.end))}` : "";
+          const record = this.caller(state, "client", owner, key) ?? (strict ? this.caller(state, "host", owner, key) : undefined);
+          if (!span || !record) { if (scoped) { unchanged = false; continue; } }
+          else {
+            transaction.cancel(record);
+            edits.push({ span, value: record.wire });
+          }
         } else if (method === "notifications/progress" && strict) {
           const span = nested(frame, "params", "progressToken"); const key = span ? `progress:${idKey(frame.raw.slice(span.start, span.end))}` : "";
           const record = this.caller(state, "host", owner, key) ?? this.caller(state, "host", null, key);
@@ -235,11 +266,16 @@ export class RequestRouting {
         count++; const id = field(frame, "id"); const rawMethod = field(frame, "method");
         const value: unknown = rawMethod === undefined ? undefined : JSON.parse(rawMethod); const method = typeof value === "string" ? value : undefined;
         const edits: Edit[] = []; let to: Owner = null; let batch = parsed.batch;
+        if (invalidIds(frame, method)) {
+          if (scoped) return transaction.fail("invalid_frame");
+          const response = method === undefined && id !== undefined; hasResponse ||= response;
+          append(response ? ownerKey(undefined) : null, frame.raw, batch); continue;
+        }
         if (method === undefined && id !== undefined) {
           hasResponse = true; const record = this.wire(state, "client", idKey(id), scoped);
           if (!record) { if (scoped) { unchanged = false; continue; } to = ownerKey(undefined); }
           else {
-            to = scoped || clients.size === 0 ? record.owner : ownerKey(undefined); batch = record.batch;
+            to = recipient(record); batch = record.batch;
             edits.push({ span: frame.fields.get("id")!, value: record.original }); transaction.remove(record);
           }
         } else if (method !== undefined && id !== undefined) {
@@ -249,14 +285,15 @@ export class RequestRouting {
             const record = this.make(state, frame, to, "host", parsed.batch, false, false);
             if (!this.admit(record, transaction)) return transaction.fail("pending_request_limit");
           }
-        } else if (method === "notifications/progress" || (method === "notifications/cancelled" && strict)) {
+        } else if (method === "notifications/progress" || method === "notifications/cancelled") {
           const progress = method === "notifications/progress"; const span = nested(frame, "params", progress ? "progressToken" : "requestId");
           const key = span ? idKey(frame.raw.slice(span.start, span.end)) : "";
-          const bucket = progress ? state.clientIndexes.progress.get(key) : state.hostIndexes.wire.get(key);
+          const bucket = progress ? state.clientIndexes.progress.get(key) : state.hostIndexes.wire.get(key) ?? state.clientIndexes.wire.get(key);
           const record = bucket && (!scoped || bucket.owners.size <= 1) ? bucket.last?.value : undefined;
-          if (!record) { if (scoped) { unchanged = false; continue; } }
+          if (!record) { if (progress ? scoped : strict) { unchanged = false; continue; } }
           else {
-            to = scoped || clients.size === 0 ? record.owner : ownerKey(undefined);
+            if (!progress) transaction.cancel(record);
+            to = recipient(record);
             if (span) edits.push({ span, value: progress ? record.progress! : record.original });
           }
         }
