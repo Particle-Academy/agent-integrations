@@ -74,6 +74,21 @@ export type NodeRelayOptions = RelayBrokerOptions & {
 
 export type NodeHandler = (req: IncomingMessage, res: ServerResponse) => unknown | Promise<unknown>;
 
+const ROUTING_ERRORS: Record<string, { status: number; message: string }> = {
+  client_label_required: { status: 400, message: "Update the relay client and supply the same non-empty client label on sends and receives." },
+  client_label_mismatch: { status: 403, message: "This subscriber belongs to another client label. Open a new receive connection." },
+  pending_request_limit: { status: 429, message: "The relay's pending request limit is full. This request was not forwarded." },
+  request_id_in_use: { status: 409, message: "This client already has a pending request with that id." },
+  ambiguous_client: { status: 409, message: "A host request requires exactly one connected client while client labels are required." },
+};
+
+function routingError(res: ServerResponse, reason: string): void {
+  const error = ROUTING_ERRORS[reason]!;
+  res.statusCode = error.status;
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify({ error: reason, message: error.message }));
+}
+
 export type NodeRelay = {
   broker: RelayBroker;
   /** Single-handler shape — routes internally based on method + URL. */
@@ -261,6 +276,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
         res.setHeader("retry-after", String(retryAfterSeconds));
         return json(res, 503, { error: "relay_busy" });
       }
+      if (!result.ok && result.reason in ROUTING_ERRORS) return routingError(res, result.reason);
       return json(res, result.ok ? 200 : 401, result.ok ? { ok: true } : { error: "invalid_token_or_frame" });
     };
   }
@@ -288,6 +304,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       client: getQuery(req).get("client") ?? undefined,
     });
     if (!sub.ok) {
+      if (sub.reason in ROUTING_ERRORS) return routingError(res, sub.reason);
       // 410 for a session that has ended, as on every other route; 401 only for
       // a wrong or missing token. EventSource treats either as final, so a
       // browser stops reconnecting to a page that is gone.
@@ -367,6 +384,7 @@ export function createNodeRelay(opts: NodeRelayOptions = {}): NodeRelay {
       client: q.get("client") ?? undefined,
     });
     if (!attached.ok) {
+      if (attached.reason in ROUTING_ERRORS) return routingError(res, attached.reason);
       return json(res, attached.reason === "session_gone" ? 410 : 401, { error: attached.reason });
     }
 

@@ -129,29 +129,50 @@ POST {base}/{session}/inbox?token=…&client=worker-7
 
 A long-poll subscriber labels itself the same way: `GET {base}/{session}/poll?…&client=worker-7`.
 
-The broker records which client sent each JSON-RPC request id and delivers the
-matching response to that client alone. Notifications (frames with no `id`)
-still reach every subscriber, because presence, activity and server-pushed state
-answer nobody and are meant for all of them.
+Labels separate clients; they do **not** authenticate their identity. Anyone with
+this session's token can choose any label. Give tokens only to trusted clients.
+Two connections using the same label receive the same replies.
 
-**Why this is not optional in a shared session.** The relay broadcast every
-frame, and the session token carries no per-agent identity — so a second holder
-of the token did not merely gain the ability to call tools, they *passively
-received the results of everyone else's calls* without making one. On a live
-application page those results carry whatever the bridges expose. That turned a
-share link from "you may act here" into "you may watch everyone acting here",
-which nobody chose: it fell out of two independently sensible decisions meeting.
+The broker gives labelled calls private wire ids and restores the caller's exact
+id in the answer, including its numeric or string type. Responses in a batch are
+split by client; a call sent in a batch gets a batch answer. An unknown response
+id is dropped. Cancellation and progress use the same routing, so an unrelated
+client cannot cancel a call or receive its progress merely by choosing its id.
+Ordinary host notifications, such as list changes, still go to everyone.
 
-A client that sends no `client` label still gets the old broadcast — narrowing
-it would break existing clients in silence — but a session where **any**
-subscriber identifies itself switches to scoped routing, and an uncorrelated
-response then reaches nobody rather than everyone. Fail closed.
+All-legacy sessions retain their existing wire ids and broadcast. In a mixed
+session, a legacy caller's answer goes only to unlabelled subscribers. To require
+labels, set `requireClientLabel: true` on the relay or pass
+`--require-client-label true` (`REQUIRE_CLIENT_LABEL=true`). It defaults to false:
+update clients before enabling it. Unlabelled remote sends and subscriptions are
+then refused with HTTP 400 and JSON `error: "client_label_required"` on sends,
+SSE subscription and polling, with an instruction to update the client and add a label; the
+browser host still needs no label. Without this switch, legacy broadcast remains
+available and labels alone are not an access-control boundary.
 
-A reply whose client is between two streams waits for it, so use the same `client` value
-when you reconnect.
+Pending calls are bounded across one broker by `maxPendingRequests` (1000) and
+`maxPendingRequestBytes` (1 MiB of retained ids, tokens and accounting overhead).
+They expire after `pendingRequestTtlMs` (4 hours). These settings are configurable,
+also through `--max-pending-requests`, `--max-pending-request-bytes` and
+`--pending-request-ttl-ms`, or the matching uppercase underscore environment
+variables. A full table refuses a new call instead of evicting an existing one.
+The relay never automatically repeats an accepted call.
 
-Fixed in 0.44.0. Reported by the Prism harness, composing two separate answers
-about fan-out and token semantics.
+A client's pending calls are discarded when its last receive connection ends;
+completed replies already queued for that label remain available on reconnect.
+Use the same label when reconnecting. Long-poll subscribers remain connected
+between polls until the existing idle expiry. Session end clears all pending
+state. Do not automatically repeat an unfinished call: its effects may have run.
+
+Our bridges do not start sampling or elicitation requests. A custom host's
+requests keep their ids and broadcast with the switch off; with the switch on,
+exactly one connected client is required, otherwise the host gets an explicit
+refusal. Only that client may answer. There is no target-client protocol field.
+
+Queues and correlation are process-local. Every request for one session must
+reach the **same broker process**, including its send and receive legs. A shared
+`Store` shares session metadata only; it does not provide multi-process queues or
+routing. Use session affinity when running several instances.
 
 ## Multiple transports on one server
 

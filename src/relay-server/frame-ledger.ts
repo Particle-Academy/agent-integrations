@@ -130,9 +130,9 @@ export class FrameLedger {
    * session's frames, and then a stranger could delete them. A session that is full
    * makes room out of its own, see {@link trim}.
    */
-  hasRoom(frame: QueuedFrame, copies: number): boolean {
+  hasRoom(frame: QueuedFrame, copies: number, additionalBytes = 0): boolean {
     const cost = frame.bytes + ENTRY_BYTES * copies;
-    return cost <= this.maxSessionBytes && this.bytes + cost <= this.maxTotalBytes;
+    return cost <= this.maxSessionBytes && this.bytes + cost + additionalBytes <= this.maxTotalBytes;
   }
 
   /** Drop a session's oldest frames, wherever they wait, until it is within its limit. */

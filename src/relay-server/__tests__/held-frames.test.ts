@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { forwardedReply } from "./forwarded-request";
 import { connect } from "node:net";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RelayBroker, type RelayBrokerOptions } from "../core";
@@ -120,7 +121,7 @@ describe("a frame sent while nobody listens", () => {
 describe("a held reply keeps to the client that asked", () => {
   it("waits for that client when another arrives first", async () => {
     broker.inbox("sess", TOKEN, request(7), { client: "alice" });
-    broker.outbox("sess", TOKEN, reply(7));
+    broker.outbox("sess", TOKEN, await forwardedReply(broker, "sess", TOKEN, reply(7)));
 
     expect(await drain(join("outbound", "mallory"))).toEqual([]);
     expect(await drain(join("outbound"))).toEqual([]);
@@ -130,7 +131,7 @@ describe("a held reply keeps to the client that asked", () => {
   it("is held while its client is between two streams and others are there", async () => {
     const bob = join("outbound", "bob");
     broker.inbox("sess", TOKEN, request(7), { client: "alice" });
-    broker.outbox("sess", TOKEN, reply(7));
+    broker.outbox("sess", TOKEN, await forwardedReply(broker, "sess", TOKEN, reply(7)));
 
     expect(await drain(bob)).toEqual([]);
     expect(await drain(join("outbound", "alice"))).toEqual([reply(7)]);
@@ -182,7 +183,7 @@ describe("a subscriber that leaves with frames unread", () => {
     const alice = join("outbound", "alice");
     const bob = join("outbound", "bob");
     broker.inbox("sess", TOKEN, request(7), { client: "alice" });
-    broker.outbox("sess", TOKEN, reply(7));
+    broker.outbox("sess", TOKEN, await forwardedReply(broker, "sess", TOKEN, reply(7)));
     alice.unsubscribe();
 
     expect(await drain(bob)).toEqual([]);

@@ -20,6 +20,10 @@ export type SettingSource = "flag" | "env" | "default";
 
 export type RelayCliConfig = {
   allowQueryTokens: boolean;
+  requireClientLabel: boolean;
+  maxPendingRequests: number;
+  maxPendingRequestBytes: number;
+  pendingRequestTtlMs: number;
   port: number;
   host: string;
   prefix: string;
@@ -37,10 +41,14 @@ export type RelayCliConfig = {
 
 export type ParseResult = { ok: true; config: RelayCliConfig } | { ok: false; error: string };
 
-type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors" | "allowQueryTokens";
+type Key = "port" | "host" | "prefix" | "ttlMs" | "maxHeldFrames" | "maxQueuedBytesPerSession" | "maxQueuedBytes" | "cors" | "allowQueryTokens" | "requireClientLabel" | "maxPendingRequests" | "maxPendingRequestBytes" | "pendingRequestTtlMs";
 
 const SETTINGS: Record<Key, { flag: string; env: string; fallback: string }> = {
   allowQueryTokens: { flag: "--allow-query-tokens", env: "ALLOW_QUERY_TOKENS", fallback: "true" },
+  requireClientLabel: { flag: "--require-client-label", env: "REQUIRE_CLIENT_LABEL", fallback: "false" },
+  maxPendingRequests: { flag: "--max-pending-requests", env: "MAX_PENDING_REQUESTS", fallback: "1000" },
+  maxPendingRequestBytes: { flag: "--max-pending-request-bytes", env: "MAX_PENDING_REQUEST_BYTES", fallback: "1048576" },
+  pendingRequestTtlMs: { flag: "--pending-request-ttl-ms", env: "PENDING_REQUEST_TTL_MS", fallback: "14400000" },
   port: { flag: "--port", env: "PORT", fallback: "8787" },
   // Loopback by default: this relay fronts terminal_run (RCE) and register is
   // unauthenticated, so it must not listen on all interfaces unless the
@@ -106,9 +114,7 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
   }
 
   const named = (key: Key) => (sources[key] === "env" ? SETTINGS[key].env : SETTINGS[key].flag);
-  if (raw.allowQueryTokens !== "true" && raw.allowQueryTokens !== "false") {
-    return { ok: false, error: `${named("allowQueryTokens")} must be true or false` };
-  }
+  for (const key of ["allowQueryTokens", "requireClientLabel"] as const) if (raw[key] !== "true" && raw[key] !== "false") return { ok: false, error: `${named(key)} must be true or false` };
 
   const port = Number(raw.port);
   if (!Number.isInteger(port) || port <= 0 || port > 65535) {
@@ -120,7 +126,7 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
     return { ok: false, error: `invalid ${named("ttlMs")}: ${raw.ttlMs}` };
   }
 
-  const limits = { maxHeldFrames: 0, maxQueuedBytesPerSession: 0, maxQueuedBytes: 0 };
+  const limits = { maxHeldFrames: 0, maxQueuedBytesPerSession: 0, maxQueuedBytes: 0, maxPendingRequests: 0, maxPendingRequestBytes: 0, pendingRequestTtlMs: 0 };
   for (const key of Object.keys(limits) as (keyof typeof limits)[]) {
     limits[key] = Number(raw[key]);
     if (!Number.isInteger(limits[key]) || limits[key] < 0) {
@@ -153,6 +159,7 @@ export function parseRelayArgs(argv: readonly string[], env: Readonly<Record<str
     ok: true,
     config: {
       allowQueryTokens: raw.allowQueryTokens === "true",
+      requireClientLabel: raw.requireClientLabel === "true",
       port,
       host: raw.host,
       prefix: raw.prefix,

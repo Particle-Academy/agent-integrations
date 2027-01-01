@@ -66,6 +66,14 @@ Vendored source: `npx fancy-cli@latest add <slug>`.
 
 ## Traps
 
+- **Relay client labels are routing, not identity.** Send the same `client` label
+  on each remote send and receive. Update clients before enabling the optional
+  `requireClientLabel` relay setting (default false). A shared session token lets
+  its holder choose any label. Keep every session on one broker process; a
+  shared session `Store` does not share queues or pending calls. See
+  [the relay contract](./docs/relay-protocol.md#multiple-clients-and-who-sees-a-reply)
+  for pending limits, disconnects and custom host requests.
+
 - **The root barrel is core-only.** Bridges whose peer is optional
   (`fancy-whiteboard`, `fancy-flow`) and `SharedWhiteboard` are reachable only
   through their subpaths. Importing them from the root will not work.

@@ -35,6 +35,10 @@ async function main() {
   const { port, host, prefix, ttlMs, maxHeldFrames, maxQueuedBytesPerSession, maxQueuedBytes, cors } = config;
   const relay = createNodeRelay({
     allowQueryTokens: config.allowQueryTokens,
+    requireClientLabel: config.requireClientLabel,
+    maxPendingRequests: config.maxPendingRequests,
+    maxPendingRequestBytes: config.maxPendingRequestBytes,
+    pendingRequestTtlMs: config.pendingRequestTtlMs,
     pathPrefix: prefix,
     ttlMs,
     maxHeldFrames,
@@ -95,6 +99,17 @@ Options:
   --allow-query-tokens <true|false>
                       Accept legacy query credentials (env: ALLOW_QUERY_TOKENS).
                       Default true; false requires Authorization: Bearer.
+  --require-client-label <true|false>
+                      Refuse unlabelled remote clients (REQUIRE_CLIENT_LABEL).
+                      Default false. Update clients before enabling it.
+  --max-pending-requests <n>
+                      Pending calls across the broker (MAX_PENDING_REQUESTS).
+                      Default 1000; a full table refuses a new call.
+  --max-pending-request-bytes <n>
+                      Pending id and token bytes (MAX_PENDING_REQUEST_BYTES).
+                      Default 1_048_576.
+  --pending-request-ttl-ms <n>
+                      Pending lifetime (PENDING_REQUEST_TTL_MS). Default 14_400_000.
   --max-held-frames <n>
                       Frames held per session and direction while nobody reads
                       them (env: MAX_HELD_FRAMES). Default 64; 0 holds none.

@@ -208,10 +208,12 @@ describe("a poll subscriber is a subscriber like any other", () => {
     const mallory = (await call(url(running.base, "rt-4", "direction=outbound&wait=0&client=mallory"))).json.subscriber;
 
     await post(`${running.base}/rt-4/inbox?token=${TOKEN}&client=alice`, { jsonrpc: "2.0", id: 7, method: "tools/call" });
-    await post(`${running.base}/rt-4/outbox?token=${TOKEN}`, { jsonrpc: "2.0", id: 7, result: { secret: true } });
+    const received = await call(url(running.base, "rt-4", "direction=inbound&wait=0"));
+    const wire = received.json.frames.map((raw: string) => JSON.parse(raw)).find((frame: { method?: string }) => frame.method === "tools/call").id;
+    await post(`${running.base}/rt-4/outbox?token=${TOKEN}`, { jsonrpc: "2.0", id: wire, result: { secret: true } });
 
-    const atAlice = await call(url(running.base, "rt-4", `direction=outbound&wait=0&subscriber=${alice}`));
-    const atMallory = await call(url(running.base, "rt-4", `direction=outbound&wait=0&subscriber=${mallory}`));
+    const atAlice = await call(url(running.base, "rt-4", `direction=outbound&wait=0&client=alice&subscriber=${alice}`));
+    const atMallory = await call(url(running.base, "rt-4", `direction=outbound&wait=0&client=mallory&subscriber=${mallory}`));
     expect(atAlice.json.frames).toHaveLength(1);
     expect(atMallory.json.frames).toEqual([]);
   });

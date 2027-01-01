@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { forwardedReply } from "./forwarded-request";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { RelayBroker, type RelayBrokerOptions } from "../core";
 import { sleep, TOKEN } from "./http";
@@ -173,7 +174,7 @@ describe.each(KINDS)("$kind: the unread frames of one that leaves", ({ setUp }) 
     const { join } = setUp();
     const alice = join("alice");
     broker.inbox("sess", TOKEN, request(7), { client: "alice" });
-    send(reply(7));
+    send(await forwardedReply(broker, "sess", TOKEN, reply(7)));
     const mallory = join("mallory");
     const nameless = join();
     const again = join("alice");

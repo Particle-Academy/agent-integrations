@@ -1,3 +1,4 @@
+import { forwardedId } from "./forwarded-request";
 import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import { RelayBroker } from "../core";
 
@@ -82,11 +83,12 @@ describe("replies route to the caller, not to every token holder", () => {
       client: "alice",
     });
 
+    const wire = await forwardedId(broker, "sess", TOKEN);
     // The page answers.
     broker.outbox(
       "sess",
       TOKEN,
-      JSON.stringify({ jsonrpc: "2.0", id: 7, result: { secret: "customer records" } }),
+      JSON.stringify({ jsonrpc: "2.0", id: wire, result: { secret: "customer records" } }),
     );
 
     expect(await drain(alice)).toHaveLength(1);
@@ -127,10 +129,12 @@ describe("replies route to the caller, not to every token holder", () => {
     const bob = ok(broker.subscribe("sess", TOKEN, "outbound", { client: "bob" }));
 
     broker.inbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 1, method: "a" }), { client: "alice" });
+    const firstWire = await forwardedId(broker, "sess", TOKEN);
     broker.inbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 2, method: "b" }), { client: "bob" });
+    const secondWire = await forwardedId(broker, "sess", TOKEN);
 
-    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 2, result: { forBob: true } }));
-    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 1, result: { forAlice: true } }));
+    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: secondWire, result: { forBob: true } }));
+    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: firstWire, result: { forAlice: true } }));
 
     expect((await drain(alice)).join()).toContain("forAlice");
     expect((await drain(bob)).join()).toContain("forBob");
@@ -155,10 +159,11 @@ describe("replies route to the caller, not to every token holder", () => {
     const alice = ok(broker.subscribe("sess", TOKEN, "outbound", { client: "alice" }));
 
     broker.inbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 5, method: "x" }), { client: "alice" });
-    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 5, result: { first: true } }));
+    const wire = await forwardedId(broker, "sess", TOKEN);
+    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: wire, result: { first: true } }));
     expect(await drain(alice)).toHaveLength(1);
 
-    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: 5, result: { replayed: true } }));
+    broker.outbox("sess", TOKEN, JSON.stringify({ jsonrpc: "2.0", id: wire, result: { replayed: true } }));
     expect(await drain(alice)).toEqual([]);
   });
 });

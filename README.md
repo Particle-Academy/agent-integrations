@@ -553,6 +553,12 @@ For an end-to-end runnable, see the sandbox demo at `/whiteboard-agent` (added i
 
 ## External agent via relay
 
+The optional relay setting `requireClientLabel` defaults to false. Update the
+relay, then clients, before enabling it to refuse legacy unlabelled clients.
+Labels separate replies but do not authenticate a person: a token holder can
+choose any label. Keep every request of one session on the same broker process,
+even with a shared session `Store`. See [routing and limits](./docs/relay-protocol.md#multiple-clients-and-who-sees-a-reply).
+
 External MCP agents (Claude Code, Cursor, Claude Desktop, custom clients)
 reach a browser-hosted `MicroMcpServer` via a relay broker. The relay just
 shuttles JSON-RPC frames — it doesn't run tools or hold state.

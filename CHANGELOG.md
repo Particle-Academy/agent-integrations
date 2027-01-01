@@ -11,6 +11,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.74.0] - 2027-01-01
+
+### Security
+
+- Relay replies, batches, cancellation and progress now keep each client's
+  request ids separate. Update relay servers first, then clients. To refuse
+  legacy unlabelled clients, enable `requireClientLabel` (default false) after
+  updating them. Labels are not authentication; share session tokens only with
+  trusted clients. Pending requests have configurable count, byte and lifetime
+  limits, and new requests are refused when the table is full.
+
+### Fixed
+
+- Corrected multi-instance relay guidance: route every request of a session to
+  the same broker process. A shared session `Store` does not share queues or
+  request routing. Apps running several instances must use session affinity.
+
 ## [0.73.0] - 2026-12-26
 
 ### Changed

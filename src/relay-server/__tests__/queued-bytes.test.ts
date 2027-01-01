@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { forwardedId } from "./forwarded-request";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { RelayBroker, type RelayBrokerOptions } from "../core";
 import { call, openStream, post, register, sleep, startRelay, TOKEN, until, type RunningRelay } from "./http";
@@ -141,15 +142,18 @@ describe("the whole relay", () => {
     const alice = await poll("mine", "outbound", undefined, "alice");
     const page = await poll("mine");
     broker.accept("mine", TOKEN, "inbound", '{"jsonrpc":"2.0","id":7,"method":"tools/call"}', { client: "alice" });
-    await poll("mine", "inbound", page.id);
+    const received = broker.poll("mine", TOKEN, "inbound", { subscriber: page.id });
+    if (!received.ok) throw new Error(received.reason);
+    const wire = (await received.wait(0)).map((raw) => JSON.parse(raw)).find((frame: { method?: string }) => frame.method === "tools/call").id;
     inbox("stranger", frame("s", 200 * KB));
 
     const reply = JSON.stringify({ jsonrpc: "2.0", id: 7, result: "x".repeat(100 * KB) });
-    expect(broker.accept("mine", TOKEN, "outbound", reply)).toEqual({ ok: false, reason: "relay_busy" });
+    const wireReply = JSON.stringify({ jsonrpc: "2.0", id: wire, result: "x".repeat(100 * KB) });
+    expect(broker.accept("mine", TOKEN, "outbound", wireReply)).toEqual({ ok: false, reason: "relay_busy" });
     broker.unregister("stranger", TOKEN);
-    expect(broker.accept("mine", TOKEN, "outbound", reply)).toEqual({ ok: true });
+    expect(broker.accept("mine", TOKEN, "outbound", wireReply)).toEqual({ ok: true });
 
-    const again = broker.poll("mine", TOKEN, "outbound", { subscriber: alice.id });
+    const again = broker.poll("mine", TOKEN, "outbound", { subscriber: alice.id, client: "alice" });
     expect(again.ok && (await again.wait(0))).toEqual([reply]);
   });
 });
@@ -269,16 +273,21 @@ describe("over HTTP", () => {
   });
 });
 
-it("remembers a long request id or client label by its hash, and still routes the reply", async () => {
+it("bounds wire lookup keys and retained bytes for long ids and labels, while restoring the original id", async () => {
   start();
   const id = "i".repeat(200 * KB);
   const client = "c".repeat(5000);
   const agent = await poll("sess", "outbound", undefined, client);
   inbox("sess", JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call" }), client);
-  const callers = (broker as unknown as { callers: Map<string, Map<string, string>> }).callers.get("sess")!;
-  for (const entry of callers) expect(entry.join("").length).toBeLessThan(200);
+  const routing = (broker as unknown as { routing: { byWire: Map<string, unknown>; bytes: number } }).routing;
+  for (const key of routing.byWire.keys()) expect(key.length).toBeLessThan(200);
+  expect(routing.bytes).toBeLessThan(1024 * KB);
+  const wire = await forwardedId(broker, "sess", TOKEN);
 
-  broker.accept("sess", TOKEN, "outbound", JSON.stringify({ jsonrpc: "2.0", id, result: {} }));
-  const mine = broker.poll("sess", TOKEN, "outbound", { subscriber: agent.id });
-  expect(mine.ok && (await mine.wait(0))).toHaveLength(1);
+  broker.accept("sess", TOKEN, "outbound", JSON.stringify({ jsonrpc: "2.0", id: wire, result: {} }));
+  const mine = broker.poll("sess", TOKEN, "outbound", { subscriber: agent.id, client });
+  if (!mine.ok) throw new Error(mine.reason);
+  const delivered = await mine.wait(0);
+  expect(delivered).toHaveLength(1);
+  expect(JSON.parse(delivered[0]!).id).toBe(id);
 });

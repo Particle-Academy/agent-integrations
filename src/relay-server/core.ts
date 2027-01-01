@@ -1,5 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { FrameLedger, type FrameList, type QueuedFrame } from "./frame-ledger";
+import { RequestRouting, ownerKey, type RoutingOptions } from "./request-routing";
 
 /**
  * RelayBroker — pure logic for the SSE+POST tunnel described in
@@ -15,9 +16,9 @@ import { FrameLedger, type FrameList, type QueuedFrame } from "./frame-ledger";
  *   const sub = broker.subscribe("session-id", "token", "inbound");
  *   for await (const payload of sub.frames()) yield encodeSse(payload);
  *
- * Storage is an in-memory Map by default — fine for a single relay
- * process. To run multiple instances behind a load balancer, swap
- * `MemoryStore` for a Redis-backed equivalent (same Store interface).
+ * Session metadata uses an in-memory Map by default. Queues and request routing
+ * are process-local even with a custom Store: every request for a session must
+ * reach the same broker process. A shared Store alone is not a shared broker.
  */
 
 export type Direction = "inbound" | "outbound";
@@ -80,7 +81,9 @@ const DEFAULT_MAX_QUEUED_BYTES = 32 * 1024 * 1024;
 const limit = (value: number | undefined, fallback: number): number =>
   value === undefined || Number.isNaN(value) ? fallback : Math.max(0, Math.floor(value));
 
-export type RelayBrokerOptions = {
+export type RelayBrokerOptions = RoutingOptions & {
+  /** Refuse unlabelled remote sends and subscriptions. Default false; the browser host needs no label. */
+  requireClientLabel?: boolean;
   /** Sessions auto-expire after this many ms of inactivity. Default 4h. */
   ttlMs?: number;
   /** Cleanup tick interval in ms. Default 60 000. */
@@ -154,11 +157,13 @@ export class RelayBroker {
   /** Counts every waiting frame, held or queued. */
   private readonly ledger: FrameLedger;
 
-  /** Per-session map of JSON-RPC request id -> the client that asked. */
-  private callers: Map<string, Map<string, string>> = new Map();
+  private readonly routing: RequestRouting;
+  private readonly requireClientLabel: boolean;
   private reaper?: ReturnType<typeof setInterval>;
 
   constructor(opts: RelayBrokerOptions = {}) {
+    this.routing = new RequestRouting(opts);
+    this.requireClientLabel = opts.requireClientLabel ?? false;
     this.ttlMs = opts.ttlMs ?? 4 * 60 * 60 * 1000; // 4h
     this.pollIdleMs = opts.pollIdleMs ?? 60_000;
     this.maxHeldFrames = limit(opts.maxHeldFrames, DEFAULT_MAX_HELD_FRAMES);
@@ -188,7 +193,7 @@ export class RelayBroker {
     this.subs.clear();
     this.held.clear();
     this.ledger.dropAll();
-    this.callers.clear();
+    this.routing.clear();
   }
 
   /** Register a session id + token. Idempotent — same id+token re-registers,
@@ -270,7 +275,7 @@ export class RelayBroker {
     this.subs.delete(id);
     this.held.delete(id);
     this.ledger.drop(id);
-    this.callers.delete(id);
+    this.routing.clear(id);
   }
 
   /** Push a frame onto the inbound queue (external agent → browser). `false`: not accepted. */
@@ -293,36 +298,35 @@ export class RelayBroker {
     const auth = this.check(id, token);
     if (!auth.ok) return auth;
     if (!this.isFrame(payload)) return { ok: false, reason: "invalid_frame" };
+    const client = label(opts.client);
 
     if (direction === "inbound") {
-      if (!this.fanOut(id, "inbound", payload)) return { ok: false, reason: "relay_busy" };
-      // Remember WHO asked, so the reply can go back to them alone.
-      if (opts.client !== undefined) this.rememberCaller(id, payload, short(opts.client));
+      if (this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
+      const plan = this.routing.inbound(id, payload, client, client !== undefined || this.anyIdentifiedSubscriber(id));
+      if (!plan.ok) return plan;
+      if (plan.value !== null && !this.fanOut(id, "inbound", plan.value)) return { ok: false, reason: "relay_busy" };
+      plan.commit();
       return { ok: true };
     }
-
-    // A RESPONSE goes to the caller. A NOTIFICATION goes to everyone.
-    //
-    // `relay-protocol.md` has always said "tool-call replies go back on the
-    // transport that originated the call"; the relay broadcast them instead.
-    // Combined with a bearer token that carries no per-agent identity, that
-    // meant a second token holder passively received the results of everyone
-    // else's calls -- turning a share link from "you may act here" into "you
-    // may watch everyone acting here", which nobody chose.
-    //
-    // Notifications stay broadcast: presence, activity and server-pushed state
-    // answer nobody and are meant for every attached client. Narrowing those
-    // would break the collaboration this exists to serve.
-    const target = this.callerFor(id, payload);
-
-    const accepted = target === null ? this.fanOut(id, "outbound", payload) : this.fanOutTo(id, "outbound", payload, target);
-    if (!accepted) return { ok: false, reason: "relay_busy" };
-
-    // CONSUMED, now that the reply is on its way. Correlation is not a standing
-    // subscription: leaving it would let a replayed frame with the same id be
-    // delivered again, and would make the map a slow leak on a long session. A
-    // refused reply keeps it, or sending that reply again would reach nobody.
-    if (target) this.callers.get(id)?.delete(this.replyKey(payload));
+    const clients = new Set([...(this.subs.get(id)?.get("outbound")?.values() ?? [])].map((sub) => ownerKey(sub.client)));
+    const plan = this.routing.outbound(id, payload, clients, this.requireClientLabel);
+    if (!plan.ok) return plan;
+    const frames = plan.value.map((delivery) => this.ledger.frame(delivery.payload, delivery.to));
+    let extra = 0;
+    const wokenReaders = new Set<LiveSubscriber>();
+    for (const frame of frames) {
+      const readers = this.readersOf(id, "outbound", frame);
+      if (readers.length === 0 && this.maxHeldFrames === 0) continue;
+      const passing = readers.length > 0 && readers.every((sub) => !wokenReaders.has(sub) && (sub.wake !== null || !!sub.poll?.wakers.size));
+      const copies = Math.max(1, readers.length);
+      if (!passing) {
+        if (!this.ledger.hasRoom(frame, copies, extra)) return { ok: false, reason: "relay_busy" };
+      }
+      extra += frame.bytes + 256 * copies;
+      for (const reader of readers) wokenReaders.add(reader);
+    }
+    for (const frame of frames) this.sendOrHold(id, "outbound", frame);
+    plan.commit();
     return { ok: true };
   }
 
@@ -335,6 +339,9 @@ export class RelayBroker {
     // told the session is GONE, not that its token is wrong.
     const auth = this.check(id, token);
     if (!auth.ok) return auth;
+    const client = label(opts.client);
+    if (direction === "outbound" && this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
+    this.routing.noteClient(id, client);
 
     const subscriberId = randomBytes(8).toString("hex");
     const subscriber: LiveSubscriber = {
@@ -343,7 +350,7 @@ export class RelayBroker {
       queue: this.ledger.list(id),
       wake: null,
       joinedAt: this.ledger.seq,
-      client: short(opts.client),
+      client,
     };
     this.addSubscriber(id, subscriber);
     const session = this.subs.get(id);
@@ -417,10 +424,14 @@ data: …`). */
   ): PollResult {
     const auth = this.check(id, token);
     if (!auth.ok) return auth;
+    const client = label(opts.client);
+    if (direction === "outbound" && this.requireClientLabel && client === undefined) return { ok: false, reason: "client_label_required" };
+    this.routing.noteClient(id, client);
 
     const dir = this.getDirSubs(id, direction);
     const requested = opts.subscriber && SUBSCRIBER_ID_PATTERN.test(opts.subscriber) ? opts.subscriber : undefined;
     const existing = requested ? dir.get(requested) : undefined;
+    if (existing && existing.client !== client) return { ok: false, reason: "client_label_mismatch" };
 
     let subscriber: LiveSubscriber;
     let created: boolean;
@@ -435,7 +446,7 @@ data: …`). */
         queue: this.ledger.list(id),
         wake: null,
         joinedAt: this.ledger.seq,
-        client: short(opts.client),
+        client,
         poll: { lastSeen: Date.now(), parked: 0, wakers: new Set() },
       };
       this.addSubscriber(id, subscriber);
@@ -518,7 +529,7 @@ data: …`). */
     const scoped = this.anyIdentifiedSubscriber(sessionId);
     for (const frame of held.takeAll()) {
       if (frame.to !== null) {
-        (frame.to === sub.client ? sub.queue : held).push(frame);
+        (frame.to === ownerKey(sub.client) ? sub.queue : held).push(frame);
       } else if (!scoped || !this.isReply(frame.payload)) {
         sub.queue.push(frame);
       }
@@ -540,76 +551,6 @@ data: …`). */
     }
     list.insert(frames);
     while (list.length > this.maxHeldFrames) list.shift();
-  }
-
-  /**
-   * Record which client asked, keyed by JSON-RPC id.
-   *
-   * Only for REQUESTS — a frame with both an `id` and a `method`. A
-   * notification answers nobody and a response is not a question.
-   */
-  private rememberCaller(sessionId: string, payload: string, client: string): void {
-    const frame = this.parseFrame(payload);
-    if (!frame || frame.id === undefined || frame.id === null || typeof frame.method !== "string") {
-      return;
-    }
-
-    let byId = this.callers.get(sessionId);
-    if (!byId) {
-      byId = new Map();
-      this.callers.set(sessionId, byId);
-    }
-
-    // BOUNDED. A session that asks for hours must not grow this without limit,
-    // and an unanswered request would otherwise sit here forever. Oldest out
-    // first; losing the oldest correlation degrades to "delivered to nobody",
-    // which fails closed rather than open.
-    if (byId.size >= 1000) {
-      const oldest = byId.keys().next();
-      if (!oldest.done) byId.delete(oldest.value);
-    }
-
-    byId.set(short(String(frame.id)), client);
-  }
-
-  /**
-   * The client a RESPONSE belongs to, or `null` when the frame is a broadcast.
-   *
-   * Returns the empty string for a response whose id nobody is recorded as
-   * having asked — routed to NOBODY rather than to everyone. Broadcasting an
-   * uncorrelated reply "just in case" is precisely the leak being closed.
-   */
-  private callerFor(sessionId: string, payload: string): string | null {
-    // Not a response: no id, or it carries a method (a request/notification).
-    if (!this.isReply(payload)) return null;
-
-    const byId = this.callers.get(sessionId);
-    const key = this.replyKey(payload);
-
-    // LEGACY MODE is decided by whether any subscriber IDENTIFIED ITSELF, not
-    // by whether a correlation happens to have been recorded yet.
-    //
-    // Keying on the correlation map was wrong in a way a test caught: a
-    // labelled client that has subscribed but not yet asked leaves the map
-    // empty, and an unsolicited response would then broadcast to everyone --
-    // the leak reopening in the window before the first call.
-    //
-    // If nobody labelled themselves, every client is legacy and broadcast is
-    // the only thing that can work; narrowing would break them in silence.
-    //
-    // With nobody on the outbound side at all, the reply is about to be HELD. If
-    // the asker is on record it is held for them: they may be between two streams,
-    // and the first to arrive may be somebody else.
-    if (!this.anyIdentifiedSubscriber(sessionId)) {
-      const nobodyThere = !this.subs.get(sessionId)?.get("outbound")?.size;
-      if (!nobodyThere || !byId?.has(key)) return null;
-    }
-
-    return byId?.get(key) ?? "";
-  }
-
-  private replyKey(payload: string): string {
-    return short(String(this.parseFrame(payload)?.id));
   }
 
   /**
@@ -648,13 +589,6 @@ data: …`). */
     return !!frame && frame.id !== undefined && frame.id !== null && typeof frame.method !== "string";
   }
 
-  /** Deliver to the subscribers of one client only. */
-  private fanOutTo(sessionId: string, direction: Direction, payload: string, client: string): boolean {
-    // The empty string is a reply nobody is on record as asking for. It has no
-    // reader to wait for.
-    return client === "" || this.sendOrHold(sessionId, direction, this.ledger.frame(payload, client));
-  }
-
   private fanOut(sessionId: string, direction: Direction, payload: string): boolean {
     return this.sendOrHold(sessionId, direction, this.ledger.frame(payload, null));
   }
@@ -662,7 +596,7 @@ data: …`). */
   /** The subscribers a frame is for. */
   private readersOf(sessionId: string, direction: Direction, frame: QueuedFrame): LiveSubscriber[] {
     const all = [...(this.subs.get(sessionId)?.get(direction)?.values() ?? [])];
-    return frame.to === null ? all : all.filter((sub) => sub.client === frame.to);
+    return frame.to === null ? all : all.filter((sub) => ownerKey(sub.client) === frame.to);
   }
 
   /**
@@ -747,6 +681,7 @@ data: …`). */
     // been dropped must not grow an empty entry back, nor announce to nobody.
     if (!dir || dir.get(sub.id) !== sub) return;
     dir.delete(sub.id);
+    if (sub.direction === "outbound" && ![...dir.values()].some((other) => other.client === sub.client)) this.routing.clear(sessionId, ownerKey(sub.client));
 
     this.handOn(sessionId, sub.direction, sub.queue.takeAll());
     sub.queue.close();
@@ -863,10 +798,10 @@ data: …`). */
 
 export type AcceptResult =
   | { ok: true }
-  | { ok: false; reason: "invalid_token" | "session_gone" | "invalid_frame" | "relay_busy" };
+  | { ok: false; reason: "invalid_token" | "session_gone" | "invalid_frame" | "relay_busy" | "client_label_required" | "pending_request_limit" | "request_id_in_use" | "ambiguous_client" };
 
 export type PollResult =
-  | { ok: false; reason: "invalid_token" | "session_gone" }
+  | { ok: false; reason: "invalid_token" | "session_gone" | "client_label_required" | "client_label_mismatch" }
   | {
       ok: true;
       /** The id the client must echo back as `subscriber` on its next poll. */
@@ -906,6 +841,10 @@ function short(value: string): string;
 function short(value: string | undefined): string | undefined;
 function short(value: string | undefined): string | undefined {
   return value === undefined || value.length <= 64 ? value : `sha256:${sha256Hex(value)}`;
+}
+
+function label(value: string | undefined): string | undefined {
+  return value === undefined || value.trim() === "" ? undefined : short(value);
 }
 
 function sha256Hex(input: string): string {

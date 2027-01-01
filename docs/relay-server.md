@@ -485,20 +485,16 @@ missing token answers `401` — see [When a session is gone](#when-a-session-is-
 
 ## Replacing the in-memory store
 
-The default broker holds session state in a `Map`. To run multiple relay
-processes behind a load balancer, swap the store:
+The default broker holds session metadata in a `Map`; a custom `Store` can
+persist that metadata. Frame queues, subscriptions and request correlation stay
+in the broker process. A shared Redis `Store` alone does **not** make the broker
+safe to balance across processes. Every request for a session must reach the
+same broker process, including registration, sends, SSE, polls and teardown.
+Use session affinity or run one broker for each session-id prefix. Earlier
+guidance suggesting that replacing the metadata store was sufficient was wrong.
 
-```ts
-import { RelayBroker, type Store } from "@particle-academy/agent-integrations/relay-server";
-
-class RedisStore implements Store { /* ... */ }
-
-const broker = new RelayBroker({ store: new RedisStore(/* … */) });
-```
-
-Frame fan-out within a single process is still in-memory; for multi-instance
-correctness wire frames through a pub/sub (Redis Streams, NATS, etc.) by
-extending the broker or running an instance per session-id-prefix.
+For optional client-label enforcement, pending count/byte/lifetime settings and
+custom host requests, see [the routing contract](./relay-protocol.md#multiple-clients-and-who-sees-a-reply).
 
 ## Security notes
 
