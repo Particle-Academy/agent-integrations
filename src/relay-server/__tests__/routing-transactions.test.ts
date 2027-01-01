@@ -68,6 +68,15 @@ describe("routing transactions", () => {
     expect(hostReply.value).toBe(JSON.stringify({ id: 10, result: "host" })); hostReply.commit();
     const clientReply = accepted(routing.outbound("session", JSON.stringify(response(first.id)), only, true)); expect(clientReply.value).toHaveLength(1); clientReply.commit(); expect(routing.bytes).toBe(0);
   });
+
+  it("refuses a new strict host call rather than evicting an unanswered approval", () => {
+    const routing = new RequestRouting({ maxPendingRequests: 1 }); const only = new Set(["label:first"]);
+    const first = accepted(routing.outbound("session", call(10), only, true)); first.commit(); const bytes = routing.bytes;
+    expect(routing.outbound("session", call(11), only, true)).toEqual({ ok: false, reason: "pending_request_limit" });
+    expect(routing.bytes).toBe(bytes);
+    const reply = accepted(routing.inbound("session", JSON.stringify({ id: 10, result: "approved" }), "first", true, true));
+    expect(reply.value).toBe(JSON.stringify({ id: 10, result: "approved" })); reply.commit(); expect(routing.bytes).toBe(0);
+  });
 });
 
 describe("exact numeric request ids", () => {
